@@ -21,11 +21,11 @@ import initShader from "./init.wgsl"
 import stepShader from "./step.wgsl"
 import deriveShader from "./derive.wgsl"
 import projectShader from "./project.wgsl"
-import flipStashShader from "./flip-stash.wgsl"
-import flipPairShader from "./flip-pair.wgsl"
+import flipStoreShader from "./flip-store.wgsl"
 import visualShader from "./visual.wgsl"
 import blurShader from "./blur.wgsl"
 import displayShader from "./display.wgsl"
+import { createPacer } from "./pacer"
 import type { QualityTier } from "../quality/quality"
 import { qualityProbe, qualityState, subscribeQuality } from "../quality/store"
 
@@ -53,15 +53,29 @@ import { qualityProbe, qualityState, subscribeQuality } from "../quality/store"
  *    plane. project.wgsl integrates that once per texel of a fixed half-plane
  *    grid at the solver's own resolution, and the screen pass is one bilinear
  *    fetch, so the costliest pass no longer scales with the canvas size;
+ *  - not every tile is solved every step (step.wgsl). Like the dirty chunks
+ *    of a falling-sand game, a tile that a step leaves exactly as it was
+ *    sleeps until a changing neighbour wakes it; and like the time half of
+ *    adaptive mesh refinement, a tile in slow air (signal speed under a
+ *    quarter or a half of the jet's) steps every 4th or 2nd step with a 4 or
+ *    2 times longer dt. Each tile decides from its neighbours' flags of the
+ *    previous step, inside the one dispatch per step: no scheduling pass,
+ *    no indirect arguments, nothing read back;
  *  - the solver only runs while it has something to show. Like baked VFX in a
- *    game, it records a flipbook of its own steady output once (64 frames,
- *    one per 120 steps, which is what a full-speed frame advances), then plays
- *    that back on the wall clock with the live flicker noise on top, at the
- *    cost of the glow pass alone. When the pointer reaches into the flow the
- *    real solver resumes from where it stopped and crossfades in; once the
- *    gas has settled after the pointer leaves, it fades back to the loop.
- *    So the plume is always at full speed, even on a GPU that could never
- *    run 7,200 solver steps a second, and costs ~nothing while untouched.
+ *    game, it records a flipbook of its own steady glow once (64 frames, one
+ *    per 120 steps, which is what a full-speed frame advances), then plays
+ *    that back on the wall clock with flicker noise added per pixel, at the
+ *    cost of the screen passes alone: no compute at all. When the pointer
+ *    reaches into the flow the real solver resumes from where it stopped and
+ *    crossfades in; once the gas has settled after the pointer leaves, it
+ *    fades back to the loop. So the plume is always at full speed, even on a
+ *    GPU that could never run 7,200 solver steps a second;
+ *  - the live solver holds the display's refresh rate (pacer.ts): it takes
+ *    as many steps as fit a frame and slows the flow, not the frame rate,
+ *    when the GPU can't keep up;
+ *  - it steps aside while the page scrolls: the browser draws the scrolled
+ *    page only once the GPU work queued ahead of it is done, so the solver
+ *    takes a quarter of its steps until the page is at rest.
  */
 
 export interface NozzleOptions {
@@ -98,6 +112,15 @@ export interface NozzleController {
     capture(): void
     /** Pins what the next draw shows: the crossfade weight and the flipbook frame. */
     show(blend: number, frame: number): void
+    /** Tiles the last solver step ran, of `tiles` in all. */
+    awake(): Promise<number>
+    tiles: number
+    /** `false` runs every tile every step (the dense solver), for comparisons. */
+    sleep(on: boolean): void
+    /** `false` keeps every tile at level 0 (no local time stepping), for comparisons. */
+    localSteps(on: boolean): void
+    /** Tiles at each time-step level 0, 1, 2. */
+    levels(): Promise<[number, number, number]>
   }
 }
 
@@ -117,17 +140,22 @@ const NR = 112 // res=low
 const P0 = 16 // chamber pressure / ambient
 
 // Embed options the site passes.
-const MAX_STEPS = 120 // speed=120 (High)
+const MAX_STEPS = 120 // speed=120 (High): steps per 1/60 s at full speed
 /** Low tier: the flow runs at about half speed, but stays smooth on a weak GPU. */
 const MAX_STEPS_LOW = 60
-const FPS = 28 // governor target
-const MINSPF = 8
+/** Full speed in steps per second: the sim runs on the wall clock at any refresh rate. */
+const STEP_RATE = MAX_STEPS * 60
+const STEP_RATE_LOW = MAX_STEPS_LOW * 60
 const WARM = 1.8 // sim units burned through in batches on ignition
 const FLOW = 0.45 // flame flicker on the wall clock
 const FROST = 0.85
 /** Steps per frame while warming. The page used 900 on screen and 150 off; both now 150 off, 300 on. */
-const WARM_STEPS_PRELOAD = 150
+const WARM_STEPS_PRELOAD = 152 // a multiple of 4: whole local-time-stepping windows
 const WARM_STEPS_ACTIVE = 300
+/** After the last scroll event, the solver keeps yielding to the page this long (ms)... */
+const SCROLL_QUIET_MS = 200
+/** ...running this fraction of its steps (a multiple of 4 divides the batches evenly). */
+const SCROLL_SHARE = 4
 /** Rows in the per-stage parameter buffer: two RK stages per step, at the largest batch. */
 const MAX_STAGES = 2 * Math.max(MAX_STEPS, MAX_STEPS_LOW, WARM_STEPS_ACTIVE)
 
@@ -140,10 +168,15 @@ const PROJ_SPAN: [number, number] = [3.0, 0.5]
 /**
  * Flipbook: frames recorded, and solver steps between them (one full-speed
  * frame's worth, so playing a frame per 1/60 s matches the live sim at full
- * speed). Frame to frame the flow already jitters with the chamber's pressure
- * flutter, so the loop needs no crossfade at its seam.
+ * speed). The flow at the end of a recording has nothing to do with the flow
+ * at its start, so FLIP_SEAM more frames are recorded past the loop's end:
+ * playback runs frames FLIP_SEAM..FLIP_FRAMES+FLIP_SEAM-1 and dissolves the
+ * last FLIP_SEAM of them into frames 0..FLIP_SEAM-1, the frames that lead
+ * into the loop's first, so it wraps around without a jump (the usual way to
+ * loop a baked simulation).
  */
 const FLIP_FRAMES = 64
+const FLIP_SEAM = 16
 const FLIP_STEPS = MAX_STEPS
 const FLIP_FPS = 60
 /** Sim time to keep solving after the probe lets go, so the gas is back to steady before the loop takes over. */
@@ -201,39 +234,55 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
       usage: ["storage_binding", "texture_binding"],
     })
 
-    // The flipbook covers the displayed region at the solver's resolution
-    // (the grid starts at the origin, so texel (i, j) is cell (i, j)), with
-    // two frames per texel: ~10 MB for 64 frames.
-    const FLIP_SIZE: [number, number] = [Math.round(PROJ_SPAN[0] / H), Math.round(PROJ_SPAN[1] / H)]
-    const flipGroups: [number, number] = [Math.ceil(FLIP_SIZE[0] / TILE[0]), Math.ceil(FLIP_SIZE[1] / TILE[1])]
-    const flip = texture(gpu, {
-      kind: "2d-array",
-      size: FLIP_SIZE,
-      layers: FLIP_FRAMES / 2,
-      format: "rgba16float",
-      usage: ["storage_binding", "texture_binding"],
-    })
-    const stash = texture(gpu, { kind: "2d", size: FLIP_SIZE, format: "rgba16float", usage: ["storage_binding", "texture_binding"] })
-    const flipStash = compute(gpu, flipStashShader, { label: "nozzle.flip.stash", set: { fields, stashOut: stash } })
-    const flipPair = compute(gpu, flipPairShader, { label: "nozzle.flip.pair", set: { cap: { layer: 0 }, fields, stash, flipOut: flip } })
-
     // Per-stage values (pressure, time, turbulence), one vec4 row per RK stage
     // (two per step), uploaded once per frame; the kernel indexes them with a
-    // GPU step counter that alternates between two buffers (see step.wgsl).
+    // GPU step counter that each step advances for the next.
     const params = storage(gpu, MAX_STAGES * 16, "read")
-    const counterA = storage(gpu, 4)
-    const counterB = storage(gpu, 4)
     const rows = new Float32Array(MAX_STAGES * 4)
-    const zero = new Uint32Array(1)
+    // [step within the frame, global step], read by one step and advanced into
+    // the other buffer for the next, like the state
+    const counters = [storage(gpu, 8), storage(gpu, 8)] as const
+    const counterStart = new Uint32Array(2)
+    /** Steps taken since ignition. Frames start on a multiple of 4: the sync step of local time stepping. */
+    let globalStep = 0
 
-    const mkStep = (src: StorageBuffer, dst: StorageBuffer, counterIn: StorageBuffer, counterOut: StorageBuffer) =>
+    // Per tile, what the last step did: changed, time-step level, and the
+    // fastest signal speed in it (step.wgsl). Each step reads one buffer and
+    // writes the other, so a tile decides from its neighbours' previous step.
+    const TILES = groups[0] * groups[1]
+    const tileState = [storage(gpu, TILES * 8), storage(gpu, TILES * 8)] as const
+    // every tile changed, at level 0, and fast until it reports its speed
+    const freshTiles = new Uint32Array(TILES * 2)
+    for (let i = 0; i < TILES; i++) {
+      freshTiles[2 * i] = 1
+      freshTiles[2 * i + 1] = 0x42c80000 // 100.0f
+    }
+    // local time stepping stays off until it is validated on real GPUs: a
+    // flame that brightened without bound was reported with it on
+    const sched = { everyTile: 0, lts: 0 }
+
+    // parity 0: state in A, result in C; parity 1: state in C, result in A.
+    // A tile that doesn't run writes neither, which is safe: a sleeping tile
+    // was left exactly as it was, and a tile on a long step copies its result
+    // over on the step after it, so both buffers agree on it.
+    const mkStep = (p: 0 | 1) =>
       compute(gpu, stepShader, {
         label: "nozzle.step",
-        set: { grid, probe: probeU, src, dst, params, counterIn, counterOut },
+        constants: { SMAX },
+        set: {
+          grid,
+          probe: probeU,
+          src: p ? C : A,
+          dst: p ? A : C,
+          params,
+          counterIn: counters[p],
+          counterOut: counters[p ^ 1],
+          tileIn: tileState[p],
+          tileOut: tileState[p ^ 1],
+          sched,
+        },
       })
-    // parity 0: state in A, result in C; parity 1: state in C, result in A.
-    // The step counter swaps buffers the same way.
-    const steps: [Compute, Compute] = [mkStep(A, C, counterA, counterB), mkStep(C, A, counterB, counterA)]
+    const steps: [Compute, Compute] = [mkStep(0), mkStep(1)]
     const derives = [A, C].map((src) => compute(gpu, deriveShader, { label: "nozzle.derive", set: { grid, src, fields } }))
     const reset = compute(gpu, initShader, { label: "nozzle.init", set: { grid, dst: A } })
 
@@ -258,9 +307,10 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
 
     // The glow projection (project.wgsl): fixed size per tier, so it never
     // follows the canvas. Low halves the texels each way and the ray samples.
-    type Projection = { tex: Texture; kernel: Compute; groups: [number, number] }
+    type Projection = { tex: Texture; kernel: Compute; groups: [number, number]; size: [number, number] }
+    const projSize = (t: QualityTier): [number, number] => [Math.ceil(PROJ_SPAN[0] * projDensity(t)), Math.ceil(PROJ_SPAN[1] * projDensity(t))]
     const mkProjection = (t: QualityTier): Projection => {
-      const size: [number, number] = [Math.ceil(PROJ_SPAN[0] * projDensity(t)), Math.ceil(PROJ_SPAN[1] * projDensity(t))]
+      const size = projSize(t)
       const tex = texture(gpu, { kind: "2d", size, format: "rgba16float", usage: ["storage_binding", "texture_binding"] })
       const kernel = compute(gpu, projectShader, {
         label: `nozzle.project.${t}`,
@@ -274,24 +324,36 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
             soot: KEROLOX.soot,
             bandK: KEROLOX.bandK,
             tK: 875,
-            time: 0,
-            turb: TURB,
-            blend: 0,
-            flipLayer: 0,
-            flipHalf: 0,
           },
           fields,
           fieldSampler: linear,
           glowOut: tex,
-          flip,
         },
       })
-      return { tex, kernel, groups: [Math.ceil(size[0] / TILE[0]), Math.ceil(size[1] / TILE[1])] }
+      return { tex, kernel, size, groups: [Math.ceil(size[0] / TILE[0]), Math.ceil(size[1] / TILE[1])] }
     }
     let projection = mkProjection(tier)
+
+    // The flipbook stores the projected glow itself, one frame per layer at
+    // the projection's resolution (~20 MB for 64 frames on High, a quarter of
+    // that on Low), so playing it back is a texture fetch per pixel: no
+    // compute pass at all while the loop runs.
+    const FLIP_SIZE = projection.size
+    const flipGroups: [number, number] = [Math.ceil(FLIP_SIZE[0] / TILE[0]), Math.ceil(FLIP_SIZE[1] / TILE[1])]
+    const flip = texture(gpu, {
+      kind: "2d-array",
+      size: FLIP_SIZE,
+      layers: FLIP_FRAMES + FLIP_SEAM,
+      format: "rgba16float",
+      usage: ["storage_binding", "texture_binding"],
+    })
+    const flipStore = compute(gpu, flipStoreShader, {
+      label: "nozzle.flip.store",
+      set: { cap: { layer: 0 }, glow: projection.tex, glowSampler: linear, flipOut: flip },
+    })
     const visual: Effect = effect(gpu, visualShader, {
       label: "nozzle.visual",
-      set: { glowTex: projection.tex, glowSampler: linear },
+      set: { glowTex: projection.tex, glowSampler: linear, flip },
     })
     const blur: Effect = effect(gpu, blurShader, { label: "nozzle.blur", set: { srcSampler: linear } })
     const display: Effect = effect(gpu, displayShader, {
@@ -304,8 +366,7 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
       ...steps.map((s) => s.compile()),
       ...derives.map((d) => d.compile()),
       reset.compile(),
-      flipStash.compile(),
-      flipPair.compile(),
+      flipStore.compile(),
       projection.kernel.compile(),
       visual.compile(VT),
       blur.compile(VB1a),
@@ -367,6 +428,17 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
           span: PROJ_SPAN,
           xv: XV,
           height: VT.size[1],
+          // per frame, in draw()
+          time: 0,
+          turb: TURB,
+          blend: 0,
+          flipT: 0,
+          seamA: 0,
+          seamB: 0,
+          seamWA: 0,
+          seamWB: 0,
+          flipA: 0,
+          flipB: 1,
         },
       })
     }
@@ -376,6 +448,8 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
     /* ------------------------------------------------------------ solver */
 
     let parity = 0
+    /** performance.now() until which the page counts as scrolling. */
+    let scrollQuietAt = 0
     let t = 0
     let tIgn = 0
     let p0 = 1
@@ -399,25 +473,28 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
      *   record  the solver runs and every FLIP_STEPS steps becomes a flipbook frame
      *   loop    the flipbook plays; the solver is idle
      *   live    the pointer is in the flow, so the real solver runs
-     * `blend` crossfades the glow's gas state from live (0) to the flipbook (1).
+     * `blend` crossfades the glow from live (0) to the flipbook (1).
      */
     let mode: Mode = "warm"
     let blend = 0
     /** Flipbook playhead, in frames, on the wall clock. */
     let flipClock = 0
-    /** Flipbook frames recorded so far (0..FLIP_FRAMES). */
+    /** Flipbook frames recorded so far (0..FLIP_FRAMES + FLIP_SEAM). */
     let flipCount = 0
     /** Solver steps since the last recorded frame. */
     let recSteps = 0
     /** Sim time before which the flow still carries a probe's disturbance. */
     let calmAt = 0
 
+    /** Whole local-time-stepping windows (every batch starts on a sync step), within the stage buffer. */
+    const steps4 = (n: number) => Math.min(Math.max(4, Math.ceil(n / 4) * 4), MAX_STAGES / 2)
+
     /**
      * Encodes `n` solver steps and a field update into one compute pass, and
      * with `capture` stores the result as the next flipbook frame.
      */
     function solve(n: number, capture = false) {
-      n = Math.min(n, MAX_STAGES / 2)
+      n = steps4(n)
       // the host half of each step: the pressure schedule and per-stage values
       let par = parity
       for (let i = 0; i < n; i++) {
@@ -433,9 +510,12 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
         t += DT
       }
       params.write(rows.subarray(0, n * 8))
-      counterA.write(zero)
-      const slot = capture && flipCount < FLIP_FRAMES ? flipCount++ : -1
-      if (slot >= 0 && slot % 2 === 1) flipPair.set({ cap: { layer: slot >> 1 } })
+      counterStart[0] = 0
+      counterStart[1] = globalStep >>> 0
+      counters[par].write(counterStart)
+      globalStep += n
+      const slot = capture && flipCount < FLIP_FRAMES + FLIP_SEAM ? flipCount++ : -1
+      if (slot >= 0) flipStore.set({ cap: { layer: slot } })
       // the GPU half: n dispatches with fixed bindings, nothing set between them
       track(frame(gpu, (f) =>
         f.computePass({ label: "nozzle.solve" }, (pass) => {
@@ -444,19 +524,48 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
             par ^= 1
           }
           pass.dispatch(derives[par], groups[0], groups[1])
-          // even frames wait in the stash; odd ones write the pair to a layer
-          if (slot >= 0) pass.dispatch(slot % 2 === 0 ? flipStash : flipPair, flipGroups[0], flipGroups[1])
+          // a captured frame: project its glow and store it as a flipbook layer
+          if (slot >= 0) {
+            pass.dispatch(projection.kernel, projection.groups[0], projection.groups[1])
+            pass.dispatch(flipStore, flipGroups[0], flipGroups[1])
+          }
         })
       ))
       parity = par
+      return n
+    }
+
+    /**
+     * The layers showing playback frame i (0..FLIP_FRAMES): the recorded frame,
+     * and near the end of the loop the one it dissolves into, and by how much.
+     */
+    function flipLayers(i: number) {
+      const layer = FLIP_SEAM + (i % FLIP_FRAMES)
+      const into = layer - FLIP_FRAMES
+      return into >= 0 ? { layer, seam: into, w: into / FLIP_SEAM } : { layer, seam: 0, w: 0 }
     }
 
     function draw(out: Target = view) {
       track(frame(gpu, (f) => {
         const { kernel, groups: pg } = projection
-        const fi = Math.floor(flipClock) % FLIP_FRAMES
-        kernel.set({ proj: { time: (performance.now() / 1000) * FLOW, blend, flipLayer: fi >> 1, flipHalf: fi & 1 } })
-        f.computePass({ label: "nozzle.project" }, (pass) => pass.dispatch(kernel, pg[0], pg[1]))
+        const fi = Math.floor(flipClock)
+        const a = flipLayers(fi)
+        const b = flipLayers(fi + 1)
+        visual.set({
+          vis: {
+            time: (performance.now() / 1000) * FLOW,
+            blend,
+            flipT: flipClock - fi,
+            flipA: a.layer,
+            flipB: b.layer,
+            seamA: a.seam,
+            seamB: b.seam,
+            seamWA: a.w,
+            seamWB: b.w,
+          },
+        })
+        // the live glow is only projected while it shows: the loop is baked
+        if (blend < 1) f.computePass({ label: "nozzle.project" }, (pass) => pass.dispatch(kernel, pg[0], pg[1]))
         f.pass(VT, visual)
         blur.set({ blur: { dir: [2 / VT.size[0], 0], out: VB1a.size }, src: VT })
         f.pass(VB1a, blur)
@@ -483,6 +592,7 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
     // ambient air at rest, then light the engine at once: the warm start skips
     // the startup transient so the plume is fully out on the first visible frame
     reset.dispatch(groups[0], groups[1])
+    for (const b of tileState) b.write(freshTiles)
     ignited = true
     tIgn = t
 
@@ -534,20 +644,18 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
     /* -------------------------------------------------------------- loop */
 
     const warming = () => t - tIgn < WARM
-    const maxSteps = () => (tier === "low" ? MAX_STEPS_LOW : MAX_STEPS)
-    let spf = Math.max(12, MINSPF)
+    const fullRate = () => (tier === "low" ? STEP_RATE_LOW : STEP_RATE)
+    // Holds the display's refresh rate by giving way on solver steps (pacer.ts).
+    const pacer = createPacer({ initialRate: STEP_RATE / 2, minPerFrame: 2, maxPerFrame: MAX_STAGES / 2 })
     let last = performance.now()
-    let acc = 0
-    let frames = 0
-    let lastAdapt = last
 
-    // Presented-frame health, judged against the governor's own target: the
-    // governor sheds solver steps first, so Low is requested only when even
-    // its lightest High frame cannot hold ~80% of that rate.
+    // Presented-frame health, judged against the display's refresh rate: the
+    // pacer sheds solver steps first, so Low is requested only when even the
+    // lightest High frame cannot hold ~80% of it.
     const health = qualityProbe()
     let lastTick = performance.now()
     const sample = (now: number, rendered: boolean) => {
-      health.frame({ deltaMs: now - lastTick, active: active && !document.hidden && !warming(), rendered, targetFps: FPS })
+      health.frame({ deltaMs: now - lastTick, active: active && !document.hidden && !warming(), rendered })
       lastTick = now
     }
 
@@ -570,10 +678,11 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
           tier = "low"
           projection = low
           visual.set({ glowTex: low.tex })
+          flipStore.set({ glow: low.tex })
           layout() // glow target to quarter resolution
           previous.kernel.dispose()
           previous.tex.dispose()
-          spf = Math.min(spf, maxSteps())
+          pacer.reset()
           health.reset()
         })
         .catch((err) => console.warn("[nozzle] Low tier unavailable, staying on High", err))
@@ -584,16 +693,14 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
      * every FLIP_STEPS steps once the flow is calm. Returns the steps taken.
      */
     function record(budget: number) {
-      if (t < calmAt) {
-        solve(budget)
-        return budget
-      }
-      const n = Math.min(budget, FLIP_STEPS - recSteps)
+      if (t < calmAt) return solve(budget)
+      // FLIP_STEPS is a multiple of 4, and so is every batch
+      const n = Math.min(steps4(budget), FLIP_STEPS - recSteps)
       recSteps += n
       const capture = recSteps >= FLIP_STEPS
       if (capture) recSteps = 0
       solve(n, capture)
-      if (flipCount >= FLIP_FRAMES) mode = "loop"
+      if (flipCount >= FLIP_FRAMES + FLIP_SEAM) mode = "loop"
       return n
     }
 
@@ -605,12 +712,18 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
         return
       }
       if (mode === "warm" && !warming()) mode = "record"
+      // The page is scrolling: the browser can only draw the scrolled page once
+      // the GPU work queued ahead of it is done, and WebGPU has no lower
+      // priority queue to put the solver on, so the solver steps aside instead.
+      const scrolling = now < scrollQuietAt
       if (!active) {
         // off screen: finish the warm-up and the recording gently without
         // drawing, then stop scheduling frames until the card is in view
         last = now
-        if (mode === "warm") solve(WARM_STEPS_PRELOAD)
-        else if (mode === "record") record(FLIP_STEPS)
+        // smaller batches while the page scrolls, but keep going: the flame
+        // should be formed by the time it scrolls into view
+        if (mode === "warm") solve(scrolling ? WARM_STEPS_PRELOAD / SCROLL_SHARE : WARM_STEPS_PRELOAD)
+        else if (mode === "record") record(scrolling ? FLIP_STEPS / SCROLL_SHARE : FLIP_STEPS)
         else {
           // nobody is watching a live flow: hand straight back to the loop
           if (mode === "live") mode = "loop"
@@ -621,8 +734,9 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
         raf = requestAnimationFrame(loop)
         return
       }
-      // clamp so a long pause doesn't read as one huge slow frame and starve spf
-      const fdt = Math.min(Math.max((now - last) / 1000, 0), 0.1)
+      const dtMs = now - last
+      // clamp so a long pause doesn't read as one huge frame
+      const fdt = Math.min(Math.max(dtMs / 1000, 0), 0.1)
       last = now
 
       // A pointer over the plume (or a probe still easing out) disturbs the
@@ -640,14 +754,21 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
           recSteps = 0
         }
       } else if (mode === "live" && t >= calmAt) {
-        mode = flipCount >= FLIP_FRAMES ? "loop" : "record"
+        mode = flipCount >= FLIP_FRAMES + FLIP_SEAM ? "loop" : "record"
       }
 
-      // the solver runs while it is shown, or still fading out under the loop
+      // the solver runs while it is shown, or still fading out under the loop,
+      // as many steps as fit the frame (warming on screen may run ahead of real time)
+      const solving = mode === "warm" || mode === "record" || mode === "live" || blend < 1
+      // each frame submits two pieces of GPU work (solve, draw): three still
+      // unfinished means the GPU is more than a whole frame behind
+      const behind = inFlight >= 3
+      let budget = solving ? pacer.frame(dtMs, behind, mode === "warm" ? WARM_STEPS_ACTIVE * 60 : fullRate()) : 0
+      // while scrolling the flow slows, so the page draws first
+      if (scrolling && budget > 0) budget = Math.max(4, Math.floor(budget / SCROLL_SHARE))
       let n = 0
-      if (mode === "warm") n = WARM_STEPS_ACTIVE
-      else if (mode === "record") n = record(spf)
-      else if (mode === "live" || blend < 1) n = spf
+      if (mode === "record") n = record(budget)
+      else if (solving && budget > 0) n = steps4(budget)
       updateProbe(fdt, n * DT)
       if (n > 0 && mode !== "record") solve(n)
 
@@ -655,22 +776,6 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
       flipClock = (flipClock + fdt * FLIP_FPS) % FLIP_FRAMES
       draw()
       sample(now, true)
-
-      // adapt steps/frame to hold the frame rate, judged only on frames that solved
-      if (n > 0 && mode !== "warm") {
-        acc += fdt
-        frames++
-      }
-      if (now - lastAdapt > 350) {
-        if (frames > 0) {
-          const avg = acc / frames
-          if (avg > 1 / (FPS * 0.82)) spf = Math.max(MINSPF, Math.floor(spf * 0.8))
-          else if (avg < 1 / FPS) spf = Math.min(maxSteps(), Math.ceil(spf * 1.3) + 1)
-        }
-        acc = 0
-        frames = 0
-        lastAdapt = now
-      }
       raf = requestAnimationFrame(loop)
     }
 
@@ -685,6 +790,11 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
       if (!document.hidden) last = lastTick = performance.now()
     }
     document.addEventListener("visibilitychange", onVisibility)
+    // capture: also scrolls of inner elements, which don't bubble
+    const onScroll = () => {
+      scrollQuietAt = performance.now() + SCROLL_QUIET_MS
+    }
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true })
 
     gpu.lost.then(() => {
       disposed = true
@@ -721,6 +831,28 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
           blend = b
           flipClock = frame
         },
+        // the buffer the last step wrote is the one the next step reads
+        awake: async () => {
+          const t = new Uint32Array(await tileState[parity].read())
+          let n = 0
+          for (let i = 0; i < TILES; i++) n += (t[2 * i]! >> 3) & 1
+          return n
+        },
+        tiles: TILES,
+        sleep: (on) => {
+          sched.everyTile = on ? 0 : 1
+          for (const s of steps) s.set({ sched: { everyTile: sched.everyTile } })
+        },
+        localSteps: (on) => {
+          sched.lts = on ? 1 : 0
+          for (const s of steps) s.set({ sched: { lts: sched.lts } })
+        },
+        levels: async () => {
+          const t = new Uint32Array(await tileState[parity].read())
+          const out: [number, number, number] = [0, 0, 0]
+          for (let i = 0; i < TILES; i++) out[Math.min((t[2 * i]! >> 1) & 3, 2)]++
+          return out
+        },
       },
       dispose() {
         if (disposed) return
@@ -730,6 +862,7 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
         offQuality()
         health.dispose()
         document.removeEventListener("visibilitychange", onVisibility)
+        window.removeEventListener("scroll", onScroll, { capture: true })
         gpu.dispose()
       },
     }

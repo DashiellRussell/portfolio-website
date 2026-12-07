@@ -67,7 +67,9 @@ export function ExperiencePanel({
           </div>
         ) : experience.visual === "robotics" ? (
           <div className="relative h-full w-full bg-[var(--surface-sunken)]">
-            <OnScreen>
+            {/* slow to rebuild (renderer, models, procedural boards): load two
+                screens ahead and keep it, only pausing it off screen */}
+            <OnScreen keep ahead={2}>
               <RoboticsBench />
             </OnScreen>
           </div>

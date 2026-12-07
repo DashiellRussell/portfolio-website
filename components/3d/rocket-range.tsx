@@ -4,7 +4,8 @@ import { useEffect, useMemo, useRef } from "react"
 import { Canvas, useFrame, useThree, type ThreeElements } from "@react-three/fiber"
 import * as THREE from "three"
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js"
-import { NozzleSim, NOZZLE_BG } from "./nozzle-sim"
+import { NOZZLE_BG } from "./nozzle-sim"
+import { FlameCard } from "./flame-card"
 import { useOnScreenActive } from "@/components/space/on-screen"
 import { useIsMobile } from "@/components/space/use-mobile"
 import { Prewarm, fastShaders } from "./prewarm"
@@ -519,6 +520,9 @@ function Range() {
   )
 }
 
+// phones: the panel's copy sits over the lower half of the card
+const MOBILE_FADE = "linear-gradient(to bottom, #000 0%, #000 46%, rgba(0,0,0,0.4) 64%, rgba(0,0,0,0.12) 76%, transparent 88%)"
+
 export function RocketRange() {
   const active = useOnScreenActive()
   const mobile = useIsMobile()
@@ -526,25 +530,36 @@ export function RocketRange() {
   if (mobile)
     return (
       <div style={{ position: "absolute", inset: 0, background: `#${NOZZLE_BG}` }}>
-        <NozzleSim
+        <FlameCard
           key="vertical"
           vertical
           active={active}
+          // the injector clear of the header bar, the exit a seventh of the
+          // card's width across, so a few shock cells fit above the copy
+          exitX={0.57}
+          unitsPerWidth={1.1}
           style={{
             position: "absolute",
             inset: 0,
             width: "100%",
             height: "100%",
-            maskImage: "linear-gradient(to bottom, #000 0%, #000 70%, transparent 100%)",
-            WebkitMaskImage: "linear-gradient(to bottom, #000 0%, #000 70%, transparent 100%)",
+            // the plume fades out behind the heading and is gone before the
+            // tagline, so the copy over it stays readable
+            maskImage: MOBILE_FADE,
+            WebkitMaskImage: MOBILE_FADE,
           }}
         />
       </div>
     )
   return (
     <div style={{ position: "absolute", inset: 0, background: `#${NOZZLE_BG}` }}>
-      <NozzleSim
+      <FlameCard
         active={active}
+        // the exit plane where the old sim put it (X_EXIT of a 3-unit-wide
+        // window), scaled so its exit diameter (0.192 sim units) matches the
+        // flame's (0.16 domain units)
+        exitX={X_EXIT / 3}
+        unitsPerWidth={(3 * 0.16) / 0.192}
         style={{
           position: "absolute",
           left: `${SIM_BOX.left * 100}%`,
