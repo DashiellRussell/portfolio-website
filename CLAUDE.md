@@ -114,6 +114,11 @@ Follow the vgpu docs that ship with the package (`npx vgpu docs cat getting-star
 - pre-warm pipelines (`compile()` / `compileAsync`), share frame-wide values through `uniforms(gpu)`, and record repeating draws into bundles; `set()` only what changed
 - `?vgpu-debug` makes the bench render offscreen and exposes `window.__vgpuThree.readPixels()` for headless checks (headless Chromium's software WebGPU cannot present to a canvas)
 
+Flame lab (`components/3d/flame-lab/`, page `/lab/flame`, noindex): two prototype rebuilds of the rocket flame, compared side by side before one replaces the nozzle sim. Both are planar (no axisymmetric mirroring) and share a Stable Fluids gas solver (MacCormack advection, afterburning, vorticity confinement, red-black SOR pressure) and an HDR pipeline (Planck blackbody LUT, CoD bloom with Karis average, AgX tonemap).
+- **A** (`?proto=A`): a small compressible Euler window behind the nozzle exit (`cfd-step.wgsl`, HLLC + MUSCL) resolves real shock diamonds and bow shocks around the pointer, and drives the gas solver downstream.
+- **B** (`?proto=B`): gas solver only; shock diamonds are procedural (Prandtl–Pack spacing) from advected material coordinates (`emit.wgsl`).
+- Propellant presets kerolox / methalox / hydrolox (`?preset=`); `window.__flameLab` exposes `stats()` and `debug.snapshot()` for headless checks.
+
 Render quality (`components/3d/quality/`) follows vgpu's adaptive-quality guide; `frame-health.ts`, `quality.ts` and `quality-signals.ts` are copied from its example:
 - every visitor starts High; GPU tier (detect-gpu, lazily imported), battery and presented-frame health can each ask for Low, once, site-wide; nothing upgrades automatically
 - Low: the nozzle glow projection runs at half the solver's resolution with 12 ray samples (the `SAMPLES` override), is drawn at quarter resolution, and the live solver runs at most half speed (the flipbook always plays at full speed); the bench renders at 1x instead of 1.5x
