@@ -43,11 +43,16 @@ import projectShader from "./gas-project.wgsl"
 import cfdStepShader from "./cfd-step.wgsl"
 import cfdInitShader from "./cfd-init.wgsl"
 import emitShader from "./emit.wgsl"
+import depthAxisShader from "./depth-axis.wgsl"
+import depthShader from "./depth.wgsl"
 import sceneShader from "./scene.wgsl"
 import bloomDownShader from "./bloom-down.wgsl"
 import bloomUpShader from "./bloom-up.wgsl"
 import finalShader from "./final.wgsl"
 import { blackbodyLut } from "./blackbody"
+import { AX, AY, ADX, ADY, SEAM, JET_DEFAULT, clampJet, jetDerived, type JetInfo, type JetParams } from "./jet"
+
+export type { JetInfo, JetParams }
 
 export type Proto = "A" | "B"
 export type Preset = "kerolox" | "methalox" | "hydrolox"
@@ -67,6 +72,9 @@ export interface FlameLabStats {
 export interface FlameLab {
   setProto(p: Proto): void
   setPreset(p: Preset): void
+  /** Changes A's exit state (any subset), live; returns what follows from it. */
+  setJet(p: Partial<JetParams>): JetInfo
+  jet(): { params: JetParams; info: JetInfo }
   /** Pointer in canvas CSS px, or null when it leaves. */
   pointer(at: { x: number; y: number } | null): void
   stats(): FlameLabStats
@@ -93,26 +101,6 @@ const GY = 120
 const GH = 3 / GX
 /** Radiance texels per gas cell. */
 const EMIT_UP = 2
-/** Exit radius, domain units. */
-const JET_R = 0.08
-
-/** Shock window (A): 2 x 0.8 units, cells twice as long as tall. */
-const AX = 120
-const AY = 96
-const ADX = 2.0 / AX
-const ADY = 0.8 / AY
-/** Exit state: Mach 2.2, underexpanded at twice ambient pressure, 6x ambient temperature. */
-const JET_M = 2.2
-const JET_P = 2.0
-const JET_T = 6
-const GAMMA = 1.3
-/** Fastest signals along and across the jet (A), for the time step. */
-const SMAX_X = 12
-const SMAX_Y = 5
-const CFD_DT = 0.6 / (SMAX_X / ADX + SMAX_Y / ADY)
-/** Solver time per wall second (A): the exit speed comes out at ~5 domain units/s, as in B. */
-const A_SPEED = 0.6
-
 /** Exit speed (B), domain units per second. */
 const JET_U = 5
 /** Gas substeps per frame (even), and red-black SOR sweeps of the pressure per substep. */
@@ -136,21 +124,25 @@ interface PresetLook {
   exposure: number
   diamondK: number
   glow: [number, number, number]
+  /** AgX look: contrast power and saturation (final.wgsl). */
+  power: number
+  sat: number
 }
 
 /** Emissivities per propellant; see emit.wgsl. */
 const PRESETS: Record<Preset, PresetLook> = {
-  kerolox: { gasE: 0.3, sootE: 1.4, baseSoot: 0.5, bandK: 0, band: [0, 0, 0], exposure: 1.2, diamondK: 700, glow: [1.0, 0.45, 0.12] },
-  methalox: { gasE: 0.2, sootE: 0.12, baseSoot: 0.04, bandK: 0.5, band: [0.22, 0.42, 1.0], exposure: 2.0, diamondK: 900, glow: [0.6, 0.55, 0.8] },
-  hydrolox: { gasE: 0.06, sootE: 0, baseSoot: 0, bandK: 0.12, band: [0.7, 0.42, 1.0], exposure: 4.0, diamondK: 1100, glow: [0.6, 0.45, 0.7] },
+  kerolox: { gasE: 0.3, sootE: 1.4, baseSoot: 0.5, bandK: 0, band: [0, 0, 0], exposure: 2.2, diamondK: 700, glow: [1.0, 0.45, 0.12], power: 1.12, sat: 1.3 },
+  methalox: { gasE: 0.2, sootE: 0.12, baseSoot: 0.04, bandK: 0.5, band: [0.22, 0.42, 1.0], exposure: 3.6, diamondK: 900, glow: [0.6, 0.55, 0.8], power: 1.1, sat: 1.55 },
+  hydrolox: { gasE: 0.06, sootE: 0, baseSoot: 0, bandK: 0.12, band: [0.7, 0.42, 1.0], exposure: 7.0, diamondK: 1100, glow: [0.6, 0.45, 0.7], power: 1.1, sat: 1.4 },
 }
 
-/** Shock-cell spacing (Prandtl-Pack): L = 1.306 D sqrt(M^2 - 1). */
-const CELL_L = 1.306 * 2 * JET_R * Math.sqrt(JET_M * JET_M - 1)
+/** Exit radius (B), and its shock-cell spacing (Prandtl-Pack) for the procedural diamonds. */
+const JET_R = 0.08
+const CELL_L = 1.306 * 2 * JET_R * Math.sqrt(2.2 * 2.2 - 1)
 
 /* ----------------------------------------------------------------- lab */
 
-export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: Proto; preset?: Preset } = {}): Promise<FlameLab> {
+export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: Proto; preset?: Preset; jet?: Partial<JetParams> } = {}): Promise<FlameLab> {
   const gpu: Gpu = await init({ powerPreference: "high-performance" })
   gpu.onError((e) => {
     const err = e as { code?: string; message?: string; detail?: unknown }
@@ -158,6 +150,8 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   })
   let proto: Proto = opts.proto ?? "A"
   let preset: Preset = opts.preset ?? "kerolox"
+  let jet: JetParams = clampJet({ ...JET_DEFAULT, ...opts.jet })
+  let jd = jetDerived(jet)
   let disposed = false
 
   const linear = sampler(gpu, { minFilter: "linear", magFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
@@ -166,7 +160,8 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   /* ---------------------------------------------------- solver buffers */
 
   const gasGrid = uniforms(gpu, { n: [GX, GY], h: GH, dt: 1 / 60 / GAS_SUBSTEPS })
-  const cfdGrid = uniforms(gpu, { n: [AX, AY], d: [ADX, ADY], dt: CFD_DT, jetR: JET_R, jetM: JET_M, jetP: JET_P, jetT: JET_T })
+  const cfdValues = () => ({ n: [AX, AY], d: [ADX, ADY], dt: jd.dt, jetR: jet.radius, jetM: jet.mach, jetP: jet.pressure, jetT: jet.temp })
+  const cfdGrid = uniforms(gpu, cfdValues())
   const probeGas = uniforms(gpu, { pos: [0, 0], vel: [0, 0], radius: PROBE_R, strength: 0 })
   const probeCfd = uniforms(gpu, { pos: [0, 0], vel: [0, 0], radius: PROBE_R, strength: 0 })
 
@@ -186,13 +181,10 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   const lut = storage(gpu, 256 * 16, "read")
   lut.write(blackbodyLut())
 
-  const exitRho = JET_P / JET_T
-  const exitU = JET_M * Math.sqrt((GAMMA * JET_P) / exitRho)
-
   const srcValues = () => ({
     mode: proto === "A" ? 1 : 0,
     jetU: JET_U,
-    jetR: JET_R,
+    jetR: proto === "A" ? jet.radius : JET_R,
     jetT: 1.5,
     burn: 5,
     heat: 0.9,
@@ -201,12 +193,12 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     coreDecay: 0.7,
     damp: 0.25,
     buoy: 0.12,
-    aSpeed: A_SPEED,
+    aSpeed: jd.aSpeed,
     tAmb: 0.3,
     fuelK: 0.2,
     stiff: 12,
   })
-  const boundValues = () => ({ inflowR: JET_R, inflowU: proto === "A" ? exitU * A_SPEED : JET_U })
+  const boundValues = () => (proto === "A" ? { inflowR: jet.radius, inflowU: jd.exitU * jd.aSpeed } : { inflowR: JET_R, inflowU: JET_U })
 
   /* -------------------------------------------------------- gas kernels */
 
@@ -245,7 +237,10 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
 
   const EX = GX * EMIT_UP
   const EY = GY * EMIT_UP
+  // emission of the planar slice, then what the eye sees through the round jet (depth.wgsl)
+  const emission = texture(gpu, { kind: "2d", size: [EX, EY], format: "rgba16float", usage: ["storage_binding", "texture_binding"] })
   const radiance = texture(gpu, { kind: "2d", size: [EX, EY], format: "rgba16float", usage: ["storage_binding", "texture_binding"] })
+  const centre = storage(gpu, EX * 8)
   const emitValues = () => {
     const look = PRESETS[preset]
     return {
@@ -261,11 +256,15 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
       cellL: CELL_L,
       firstX: 0.6 * CELL_L,
       jetU: JET_U,
-      seam: [1.65, 1.95],
+      seam: SEAM,
     }
   }
-  const emit = mk(emitShader, "emit", { gas: gasGrid, emit: emitValues(), cfd: cfdGrid, sa: sa[0], sb: sb[0], near: near[0], lut, radiance })
+  const emit = mk(emitShader, "emit", { gas: gasGrid, emit: emitValues(), cfd: cfdGrid, sa: sa[0], sb: sb[0], near: near[0], lut, emission })
   const emitGroups: [number, number] = [Math.ceil(EX / 16), Math.ceil(EY / 8)]
+  const emitSpan: [number, number] = [GX * GH, GY * GH]
+  const depthAxis = mk(depthAxisShader, "depthAxis", { axis: { size: [EX, EY], span: emitSpan, ease: 0.25 }, emission, centre })
+  const depthValues = (time: number) => ({ size: [EX, EY], span: emitSpan, norm: 1 / (2 * 0.08), time, flicker: 0.35, flowU: 4 })
+  const depthK = mk(depthShader, "depth", { depth: depthValues(0), emission, linearSampler: linear, centre, radiance })
 
   const hdr = { format: "rgba16float" as GPUTextureFormat }
   const sceneT = target(gpu, { size: view.size, ...hdr })
@@ -291,8 +290,8 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   }
   function applyLook() {
     const look = PRESETS[preset]
-    sceneFx.set({ scene: { origin: fit.origin, scale: fit.scale, jetR: JET_R, span: [GX * GH, GY * GH], glow: look.glow } })
-    finalFx.set({ fin: { res: view.size, exposure: look.exposure, bloom: 0.35, bg: [0.004, 0.005, 0.008], gamma: 0.6 } })
+    sceneFx.set({ scene: { origin: fit.origin, scale: fit.scale, jetR: proto === "A" ? jet.radius : JET_R, span: [GX * GH, GY * GH], glow: look.glow } })
+    finalFx.set({ fin: { res: view.size, exposure: look.exposure, bloom: 0.35, bg: [0.004, 0.005, 0.008], gamma: 0.72, power: look.power, sat: look.sat } })
     emit.set({ emit: emitValues() })
   }
 
@@ -309,14 +308,28 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     for (const c of divK) c.set({ bound: bnd })
   }
 
+  /** A new exit state takes effect live: the plume reshapes itself, no restart. */
+  function applyJet() {
+    jd = jetDerived(jet)
+    cfdGrid.set(cfdValues())
+    const s = srcValues()
+    const bnd = boundValues()
+    for (const c of source) c.set({ src: s })
+    for (const c of divK) c.set({ bound: bnd })
+    applyLook()
+  }
+
   let cfdSteps = 0
   let gasSteps = 0
+  let simTime = 0
   function stepAll(dtWall: number) {
     // A: whole steps of the compressible solver covering this frame, an even
     // number so the newest state is always in near[0]
-    cfdSteps = proto === "A" ? Math.min(96, 2 * Math.max(1, Math.round((A_SPEED * dtWall) / CFD_DT / 2))) : 0
+    cfdSteps = proto === "A" ? Math.min(96, 2 * Math.max(1, Math.round((jd.aSpeed * dtWall) / jd.dt / 2))) : 0
     gasSteps = GAS_SUBSTEPS
     gasGrid.set({ dt: dtWall / GAS_SUBSTEPS })
+    simTime += dtWall
+    depthK.set({ depth: depthValues(simTime) })
     track(
       frame(gpu, (f) =>
         f.computePass({ label: "flame.solve" }, (pass) => {
@@ -340,6 +353,8 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
             pass.dispatch(project[k]!, gasGroups[0], gasGroups[1])
           }
           pass.dispatch(emit, emitGroups[0], emitGroups[1])
+          pass.dispatch(depthAxis, Math.ceil(EX / 64), 1)
+          pass.dispatch(depthK, emitGroups[0], emitGroups[1])
         })
       )
     )
@@ -397,7 +412,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     }
     const strength = probePos ? 1 : 0
     probeGas.set({ pos: probePos ?? [0, 0], vel: probeVel, strength })
-    probeCfd.set({ pos: probePos ?? [0, 0], vel: [probeVel[0] / A_SPEED, probeVel[1] / A_SPEED], strength })
+    probeCfd.set({ pos: probePos ?? [0, 0], vel: [probeVel[0] / jd.aSpeed, probeVel[1] / jd.aSpeed], strength })
   }
 
   /* -------------------------------------------------------------- loop */
@@ -406,6 +421,8 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     ...[advect, correct, source, curlK, confine, divK, sor, project, cfdStage1, cfdStage2].flat().map((c) => c.compile()),
     cfdInit.compile(),
     emit.compile(),
+    depthAxis.compile(),
+    depthK.compile(),
   ])
   const offResize = view.onResize(layout)
   layout()
@@ -444,6 +461,12 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
       preset = p
       applyLook()
     },
+    setJet(p) {
+      jet = clampJet({ ...jet, ...p })
+      applyJet()
+      return jd.info
+    },
+    jet: () => ({ params: { ...jet }, info: jd.info }),
     pointer(at) {
       pointerAt = at
     },

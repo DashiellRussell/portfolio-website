@@ -37,8 +37,9 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     solid = smoothstep(r - px, r, abs(p.y)) * (1.0 - smoothstep(r + wall, r + wall + px, abs(p.y)));
     shade = 0.6 + 0.4 * (abs(p.y) - r) / wall;
   } else if (p.x > -0.56 && p.x <= -0.36) {
-    solid = 1.0 - smoothstep(0.075, 0.075 + px, abs(p.y));
-    shade = 0.5 + 0.5 * (1.0 - abs(p.y) / 0.075);
+    let rc = 0.94 * scene.jetR;
+    solid = 1.0 - smoothstep(rc, rc + px, abs(p.y));
+    shade = 0.5 + 0.5 * (1.0 - abs(p.y) / rc);
   }
   if (solid > 0.0) {
     // dark metal, lit by the plume (more so near the exit)

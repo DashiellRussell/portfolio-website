@@ -11,6 +11,10 @@ struct Final {
   // footage, where the core blows out and the plume is dim); a power below 1
   // narrows that range before the tone curve, like a log-encoded camera.
   gamma: f32,
+  // AgX "look" (as in Blender's Punchy): contrast power and saturation,
+  // applied on the curve's output, so the flame keeps its colour as it brightens
+  power: f32,
+  sat: f32,
 }
 
 @group(0) @binding(0) var<uniform> fin: Final;
@@ -39,6 +43,9 @@ fn agx(c: vec3f) -> vec3f {
   var v = inMat * max(c, vec3f(1e-10));
   v = (clamp(log2(v), vec3f(minEv), vec3f(maxEv)) - minEv) / (maxEv - minEv);
   v = agxContrast(v);
+  v = pow(max(v, vec3f(0.0)), vec3f(fin.power));
+  let luma = dot(v, vec3f(0.2126, 0.7152, 0.0722));
+  v = luma + fin.sat * (v - luma);
   // back to the display's primaries; the curve's output is already display-encoded
   return clamp(outMat * v, vec3f(0.0), vec3f(1.0));
 }

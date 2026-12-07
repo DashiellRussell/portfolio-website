@@ -1,6 +1,7 @@
 // What the flame emits, in sim space: one rgba16float texel per point of a
-// grid twice as fine as the gas solver's, drawn to the screen by
-// composite.wgsl. Linear HDR radiance, no tone mapping here.
+// grid twice as fine as the gas solver's (emission per unit length of the
+// planar slice), which depth.wgsl integrates along the line of sight and
+// scene.wgsl draws. Linear HDR, no tone mapping here.
 //
 // Colour is physical: temperature -> radiance through a Planck x CIE lookup
 // (blackbody.ts), absolute rather than normalised, so a 20% hotter cell is
@@ -41,7 +42,7 @@ struct Emit {
 @group(0) @binding(4) var<storage, read> sb: array<vec4f>;
 @group(0) @binding(5) var<storage, read> near: array<vec4f>;
 @group(0) @binding(6) var<storage, read> lut: array<vec4f>;
-@group(0) @binding(7) var radiance: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var emission: texture_storage_2d<rgba16float, write>;
 
 const LUT_N: f32 = 256.0;
 const LUT_T0: f32 = 500.0;
@@ -100,6 +101,6 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
   var rad = blackbody(tK) * emissivity;
   rad += emit.band * emit.bandK * fuel * core * core;
   // fade out toward the domain's open edges, so the plume leaves rather than being cut off
-  let edge = smoothstep(0.0, 0.15, span.x - p.x) * smoothstep(0.0, 0.12, 0.5 * span.y - abs(p.y));
-  textureStore(radiance, t, vec4f(rad * edge, 1.0));
+  let edge = smoothstep(0.0, 0.45, span.x - p.x) * smoothstep(0.0, 0.12, 0.5 * span.y - abs(p.y));
+  textureStore(emission, t, vec4f(rad * edge, 1.0));
 }
