@@ -257,7 +257,9 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
       freshTiles[2 * i] = 1
       freshTiles[2 * i + 1] = 0x42c80000 // 100.0f
     }
-    const sched = { everyTile: 0, lts: 1 }
+    // local time stepping stays off until it is validated on real GPUs: a
+    // flame that brightened without bound was reported with it on
+    const sched = { everyTile: 0, lts: 0 }
 
     // parity 0: state in A, result in C; parity 1: state in C, result in A.
     // A tile that doesn't run writes neither, which is safe: a sleeping tile
