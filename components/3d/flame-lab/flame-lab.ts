@@ -362,8 +362,8 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
       invExpo: 1 / look.exposure,
       time: simTime,
       frost: lookOverride.frost ?? 1,
-      // the card draws its own vapour layer over the engine
-      mist: lookOverride.mist ?? (opts.anchor ? 0 : 1),
+      // the desktop card draws its own vapour layer over the engine
+      mist: lookOverride.mist ?? (opts.anchor && !vertical ? 0 : 1),
       down: vertical ? 1 : 0,
     }
   }

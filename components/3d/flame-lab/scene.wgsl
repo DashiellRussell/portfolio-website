@@ -120,11 +120,15 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 
   // frost cover along the engine: full at the injector end, gone past the throat
   let along = 1.0 - ss(-4.4, XT + 0.3, u.x);
-  let fp = vec2f(u.x * 5.0, u.y * 5.0);
+  // gravity: down the screen, which is -y in landscape and downstream (+x)
+  // in portrait; meltwater runs that way before it refreezes, so the rime is
+  // streaked along it and icicles hang along it
+  let portrait = scene.down > 0.5;
+  let fp = select(vec2f(u.x * 5.0, u.y * 5.0), vec2f(u.x * 1.8, u.y * 9.0), portrait);
   // fine detail fades out where it would be under ~3 px (it would only alias)
   let lod = ss(0.5, 0.2, 12.0 * px);
   let fn0 = fbm(fp);
-  let under = select(ss(0.3, -1.1, u.y), 0.5, scene.down > 0.5);
+  let under = select(ss(0.3, -1.1, u.y), 0.5, portrait);
   let cover = ss(0.3, 0.6, along * (0.55 + 0.5 * fn0) + under * 0.22 * along) * scene.frost;
 
   var r = outerR(u.x);
@@ -184,8 +188,8 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     }
   }
 
-  // icicles hanging off the frosted underside (not in portrait, where that side isn't down)
-  if (scene.frost > 0.0 && scene.down < 0.5 && u.y < 0.0 && u.x > XI - DOME && u.x < XT) {
+  // icicles hanging off the frosted underside
+  if (scene.frost > 0.0 && !portrait && u.y < 0.0 && u.x > XI - DOME && u.x < XT) {
     let cell = floor(u.x * 5.0);
     let h = hash(vec2f(cell, 7.0));
     let cx = (cell + 0.3 + 0.4 * hash(vec2f(cell, 3.0))) / 5.0;
@@ -203,23 +207,108 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     }
   }
 
+  // portrait: meltwater runs down the chamber and drips off where it turns in
+  // (the shoulder into the converging section, which overhangs), so the
+  // icicles hang from that edge across the front of the engine, over the bell
+  if (scene.frost > 0.0 && portrait && u.x > XC1 && abs(u.y) < RC + WALL) {
+    let cell = floor(u.y * 6.0);
+    let h = hash(vec2f(cell, 7.0));
+    let cy = (cell + 0.3 + 0.4 * hash(vec2f(cell, 3.0))) / 6.0;
+    // seen from the side, the drip line is straight; the ones near the
+    // silhouette are seen edge-on, so shorter and thinner
+    let edge = sqrt(max(1.0 - pow(cy / (RC + WALL), 2.0), 0.0));
+    let top = XC1 + 0.04 + 0.06 * hash(vec2f(cell, 5.0));
+    let len = (0.15 + 0.6 * hash(vec2f(cell, 11.0))) * (0.4 + 0.6 * edge) * scene.frost;
+    let t = (u.x - top) / max(len, 1e-3);
+    let w = 0.06 * (0.5 + 0.5 * edge) * (1.0 - t);
+    if (h > 0.35 && t > -0.2 && t < 1.0 && abs(u.y - cy) < w) {
+      let ny = (u.y - cy) / max(w, 1e-3);
+      let n = normalize(vec3f(0.2, ny, sqrt(max(1.0 - ny * ny, 0.0))));
+      let ice = shade(n, vec3f(0.6, 0.7, 0.8), 0.15, 0.0, plume) + vec3f(0.01, 0.013, 0.016);
+      let a = ss(1.0, 0.85, t) * ss(-0.2, 0.0, t);
+      ec = mix(ec, ice, a);
+      solid = max(solid, a);
+    }
+  }
+
   var outA = 0.0;
   if (solid > 0.0) {
     col = mix(col, ec * ie, solid);
     outA = solid;
   }
 
-  // cold vapour sinking off the frosted underside, drifting downstream a little
-  if (scene.mist > 0.0 && u.x > XI - 1.2 && u.x < XT + 1.2) {
-    let below = -u.y - max(outerR(clamp(u.x, XI - DOME + 0.01, XT)), 0.6);
-    if (below > -0.2) {
-      let q = vec2f(u.x * 0.7 - scene.time * 0.08, (u.y + scene.time * 0.45) * 0.55);
-      let d = fbm(q) * fbm(q * 1.6 + 3.3);
-      let fade = ss(-0.2, 0.4, below) * exp(-max(below, 0.0) / 2.2)
-        * ss(XI - 1.2, XI - 0.2, u.x) * (1.0 - ss(XT - 0.6, XT + 1.2, u.x)) * (1.0 - solid);
-      let a = clamp(d * d * 5.0 * fade * scene.mist, 0.0, 0.5);
+  // gravity's frame: `fall` grows down the screen, `lat` runs across it
+  let lat = select(u.x, u.y, portrait);
+  let fall = select(-u.y, u.x, portrait);
+
+  // cold vapour falling off the frosted engine: from its underside in
+  // landscape; in portrait off the chamber's sides, falling beside the bell
+  if (scene.mist > 0.0) {
+    var fade = 0.0;
+    var q = vec2f(0.0);
+    if (portrait) {
+      let side = abs(u.y);
+      let below = u.x - (XI - 0.2);
+      q = vec2f((side - scene.time * 0.06) * 0.7, (u.x - scene.time * 0.45) * 0.55);
+      fade = ss(0.8, 1.25, side) * exp(-max(side - 1.3, 0.0) / 1.1) * ss(-0.2, 0.5, below) * exp(-max(below, 0.0) / 3.0) * (1.0 - ss(-1.5, 0.5, u.x));
+    } else if (u.x > XI - 1.2 && u.x < XT + 1.2) {
+      let below = -u.y - max(outerR(clamp(u.x, XI - DOME + 0.01, XT)), 0.6);
+      q = vec2f(u.x * 0.7 - scene.time * 0.08, (u.y + scene.time * 0.45) * 0.55);
+      fade = ss(-0.2, 0.4, below) * exp(-max(below, 0.0) / 2.2) * ss(XI - 1.2, XI - 0.2, u.x) * (1.0 - ss(XT - 0.6, XT + 1.2, u.x));
+    }
+    if (fade > 0.0) {
+      let dm = fbm(q) * fbm(q * 1.6 + 3.3);
+      let a = clamp(dm * dm * 5.0 * fade * (1.0 - solid) * scene.mist, 0.0, 0.5);
       let mc = (vec3f(0.05, 0.056, 0.064) + scene.glow * 0.06 * plume) * ie;
       col = mix(col, mc, a);
+      outA = max(outA, a);
+    }
+  }
+
+  // frost flaking off and falling: a few layers of columns, each column's
+  // flakes leaving the frosted engine at its own rate and wobbling as they
+  // fall, sublimating away within a couple of exit radii
+  if (scene.frost > 0.0) {
+    var fa = 0.0;
+    for (var k = 0; k < 3; k++) {
+      let kf = f32(k);
+      let cw = 0.16 + 0.05 * kf;
+      let c = floor(lat / cw + kf * 0.37);
+      let h1 = hash(vec2f(c, 13.0 + kf));
+      let h2 = hash(vec2f(c, 17.0 + kf));
+      let h3 = hash(vec2f(c, 19.0 + kf));
+      let h4 = hash(vec2f(c, 23.0 + kf));
+      let cx = (c + 0.5 + 0.6 * (h2 - 0.5) - kf * 0.37) * cw;
+      var start = 0.0;
+      var dens = 0.0;
+      if (portrait) {
+        // off the shoulder in front, and off the chamber's sides
+        let outside = abs(cx) > RC + WALL - 0.05;
+        start = select(XC1 + 0.05, XI + 0.3 + 1.3 * h3, outside);
+        dens = select(0.0, 1.0, abs(cx) < 1.4);
+      } else if (cx > XI - DOME && cx < XT + 0.2) {
+        start = outerR(cx) * 0.9;
+        dens = 1.0 - ss(-4.2, XT + 0.2, cx);
+      }
+      let sF = fall - start;
+      if (h1 < 0.9 * dens * scene.frost && sF > 0.0) {
+        let v = 0.9 + 0.8 * h3;           // exit radii a second
+        let P = 0.6 + 0.8 * h4;           // spacing along the fall
+        let ph = sF / P - scene.time * v / P + h2 * 7.0;
+        let idx = floor(ph);
+        let hf = hash(vec2f(c * 3.1 + idx, kf + 29.0));
+        let along_ = (fract(ph) - 0.5) * P;
+        let wob = 0.05 * sin(scene.time * (1.5 + h3) + idx * 2.3 + sF * 2.0) + 0.06 * (hf - 0.5);
+        let rr = max(0.03 + 0.035 * hf, 1.5 * px);
+        let dist = length(vec2f(along_ * 0.7, lat - cx - wob));
+        let life = exp(-sF / (1.4 + 1.4 * hf)) * ss(0.0, 0.15, sF) * step(0.12, hf);
+        fa = max(fa, ss(rr, rr * 0.25, dist) * life);
+      }
+    }
+    if (fa > 0.0) {
+      let a = fa * 0.9 * (1.0 - 0.5 * solid);
+      let fc = (vec3f(0.17, 0.185, 0.2) + scene.glow * 0.12 * plume) * ie;
+      col = mix(col, fc, a);
       outA = max(outA, a);
     }
   }
