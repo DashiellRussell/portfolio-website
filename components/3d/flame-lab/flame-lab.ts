@@ -82,6 +82,8 @@ export interface FlameLab {
     /** Advance `frames` frames of 1/60 s without drawing. */
     run(frames: number): void
     /** Draws one frame offscreen and returns its pixels (the canvas format's channel order). */
+    /** Overrides the preset's look (exposure, gamma, power, sat, bloom...), for tuning. */
+    look(o: Record<string, number>): void
     snapshot(): Promise<{ pixels: Uint8Array; size: readonly [number, number]; format: string }>
     /** The pointer probe in domain units, for headless checks. */
     probe(pos: [number, number] | null, vel?: [number, number]): void
@@ -101,6 +103,14 @@ const GY = 120
 const GH = 3 / GX
 /** Radiance texels per gas cell. */
 const EMIT_UP = 2
+/**
+ * Kelvin per unit of the shock solver's temperature above ambient: 300 keeps
+ * it ambient-scaled (exit gas ~1800 K). Hotter scales wash the flame toward
+ * cream: in blackbody light a given temperature step changes brightness more
+ * the cooler the gas, so the diamonds stand out most around 1500-2000 K.
+ */
+const A_K_PER_T = 300
+
 /** Exit speed (B), domain units per second. */
 const JET_U = 5
 /** Gas substeps per frame (even), and red-black SOR sweeps of the pressure per substep. */
@@ -131,9 +141,9 @@ interface PresetLook {
 
 /** Emissivities per propellant; see emit.wgsl. */
 const PRESETS: Record<Preset, PresetLook> = {
-  kerolox: { gasE: 0.3, sootE: 1.4, baseSoot: 0.5, bandK: 0, band: [0, 0, 0], exposure: 2.2, diamondK: 700, glow: [1.0, 0.45, 0.12], power: 1.12, sat: 1.3 },
-  methalox: { gasE: 0.2, sootE: 0.12, baseSoot: 0.04, bandK: 0.5, band: [0.22, 0.42, 1.0], exposure: 3.6, diamondK: 900, glow: [0.6, 0.55, 0.8], power: 1.1, sat: 1.55 },
-  hydrolox: { gasE: 0.06, sootE: 0, baseSoot: 0, bandK: 0.12, band: [0.7, 0.42, 1.0], exposure: 7.0, diamondK: 1100, glow: [0.6, 0.45, 0.7], power: 1.1, sat: 1.4 },
+  kerolox: { gasE: 0.3, sootE: 1.4, baseSoot: 0.5, bandK: 0, band: [0, 0, 0], exposure: 5, diamondK: 700, glow: [1.0, 0.45, 0.12], power: 1.12, sat: 1.0 },
+  methalox: { gasE: 0.2, sootE: 0.12, baseSoot: 0.04, bandK: 0.6, band: [0.22, 0.42, 1.0], exposure: 5, diamondK: 900, glow: [0.6, 0.55, 0.8], power: 1.1, sat: 1.2 },
+  hydrolox: { gasE: 0.06, sootE: 0, baseSoot: 0, bandK: 0.4, band: [0.7, 0.42, 1.0], exposure: 10, diamondK: 1100, glow: [0.6, 0.45, 0.7], power: 1.1, sat: 1.2 },
 }
 
 /** Exit radius (B), and its shock-cell spacing (Prandtl-Pack) for the procedural diamonds. */
@@ -194,7 +204,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     damp: 0.25,
     buoy: 0.12,
     aSpeed: jd.aSpeed,
-    tAmb: 0.3,
+    tAmb: A_K_PER_T / 1000,
     fuelK: 0.2,
     stiff: 12,
   })
@@ -257,13 +267,14 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
       firstX: 0.6 * CELL_L,
       jetU: JET_U,
       seam: SEAM,
+      kPerT: A_K_PER_T,
     }
   }
   const emit = mk(emitShader, "emit", { gas: gasGrid, emit: emitValues(), cfd: cfdGrid, sa: sa[0], sb: sb[0], near: near[0], lut, emission })
   const emitGroups: [number, number] = [Math.ceil(EX / 16), Math.ceil(EY / 8)]
   const emitSpan: [number, number] = [GX * GH, GY * GH]
   const depthAxis = mk(depthAxisShader, "depthAxis", { axis: { size: [EX, EY], span: emitSpan, ease: 0.25 }, emission, centre })
-  const depthValues = (time: number) => ({ size: [EX, EY], span: emitSpan, norm: 1 / (2 * 0.08), time, flicker: 0.35, flowU: 4 })
+  const depthValues = (time: number) => ({ size: [EX, EY], span: emitSpan, norm: 1 / (2 * 0.08), time, flicker: 0.35, flowU: 4, crisp: 0.35 })
   const depthK = mk(depthShader, "depth", { depth: depthValues(0), emission, linearSampler: linear, centre, radiance })
 
   const hdr = { format: "rgba16float" as GPUTextureFormat }
@@ -288,10 +299,11 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     fit = { origin: [(W - VIEW_W * scale) / 2 - VIEW_X0 * scale, H / 2], scale }
     applyLook()
   }
+  let lookOverride: Partial<PresetLook & { gamma: number; bloom: number }> = {}
   function applyLook() {
-    const look = PRESETS[preset]
+    const look = { gamma: 1.1, bloom: 0.2, ...PRESETS[preset], ...lookOverride }
     sceneFx.set({ scene: { origin: fit.origin, scale: fit.scale, jetR: proto === "A" ? jet.radius : JET_R, span: [GX * GH, GY * GH], glow: look.glow } })
-    finalFx.set({ fin: { res: view.size, exposure: look.exposure, bloom: 0.35, bg: [0.004, 0.005, 0.008], gamma: 0.72, power: look.power, sat: look.sat } })
+    finalFx.set({ fin: { res: view.size, exposure: look.exposure, bloom: look.bloom, bg: [0.004, 0.005, 0.008], gamma: look.gamma, power: look.power, sat: look.sat } })
     emit.set({ emit: emitValues() })
   }
 
@@ -489,6 +501,10 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
           updateProbe(1 / 60)
           stepAll(1 / 60)
         }
+      },
+      look(o) {
+        lookOverride = o
+        applyLook()
       },
       async snapshot() {
         const shot = target(gpu, { size: view.size, format: view.format })

@@ -15,6 +15,7 @@ struct Depth {
   time: f32,       // seconds
   flicker: f32,    // flicker depth, 0..1
   flowU: f32,      // how fast the flicker drifts downstream, domain units/s
+  crisp: f32,      // share of the slice itself kept on top, so shock edges stay sharp
 }
 
 @group(0) @binding(0) var<uniform> depth: Depth;
@@ -102,6 +103,8 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
     col = mix(sightline(x, c, abs(d), -1.0, Z, j), sightline(x, c, abs(d), 1.0, Z, j), up);
   }
   col *= depth.norm;
+  let slice = textureLoad(emission, t, 0).rgb;
+  col = mix(col, slice, depth.crisp);
 
   // flicker (signed y, so the halves flicker independently)
   let on = depth.flicker * smoothstep(0.15, 0.8, x);

@@ -22,7 +22,7 @@ export interface JetParams {
   radius: number
 }
 
-export const JET_DEFAULT: JetParams = { mach: 2.2, pressure: 2.0, temp: 6, radius: 0.08 }
+export const JET_DEFAULT: JetParams = { mach: 2.05, pressure: 1.3, temp: 6, radius: 0.08 }
 export const JET_RANGE: Record<keyof JetParams, readonly [number, number]> = {
   mach: [1.2, 3.0],
   pressure: [0.5, 4.0],

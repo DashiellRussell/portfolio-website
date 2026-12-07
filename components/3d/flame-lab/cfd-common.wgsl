@@ -36,6 +36,14 @@ export fn exitState(g: Cfd) -> vec4f {
   return vec4f(rho, g.jetM * c, 0.0, g.jetP);
 }
 
+// How much of a cell's gas is exhaust, guessed from its speed (the solver
+// carries no tracer): the jet moves at about its exit speed, while air the
+// jet has only heated (at the nozzle's lip, in the base plate's corners)
+// barely moves. Hot isn't enough to glow like exhaust: it has to be exhaust.
+export fn jetMaterial(W: vec4f, g: Cfd) -> f32 {
+  return smoothstep(0.15, 0.6, length(W.yz) / (g.jetM * sqrt(GAM * g.jetT)));
+}
+
 export fn cfdPos(c: vec2i, g: Cfd) -> vec2f {
   return vec2f((f32(c.x) + 0.5) * g.d.x, (f32(c.y) + 0.5) * g.d.y - 0.5 * f32(g.n.y) * g.d.y);
 }

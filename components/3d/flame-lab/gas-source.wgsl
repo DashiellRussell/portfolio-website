@@ -17,7 +17,7 @@
 // Fields: sa = (temperature above ambient in kK, fuel, soot, -),
 //         sb = (age, eta, core, -).
 import { Gas, cellPos, idx } from "./gas-common.wgsl";
-import { Cfd, toPrim, bilinCfd, inWindow } from "./cfd-common.wgsl";
+import { Cfd, toPrim, bilinCfd, inWindow, jetMaterial } from "./cfd-common.wgsl";
 
 struct Src {
   mode: u32,       // 0: B (nozzle inflow), 1: A (coupled to the shock window)
@@ -32,7 +32,7 @@ struct Src {
   damp: f32,       // velocity damping, 1/s
   buoy: f32,       // buoyancy per kK
   aSpeed: f32,     // A: wall seconds -> solver time, so A's velocities -> domain units / s
-  tAmb: f32,       // A: ambient temperature, kK (the solver's T = 1)
+  tAmb: f32,       // A: kK per unit of the solver's temperature above ambient (emit.wgsl's kPerT)
   fuelK: f32,      // A: fuel per unit of the solver's temperature excess
   stiff: f32,      // B: how hard the intact core holds its exit speed, 1/s
 }
@@ -103,7 +103,7 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
     let W = mix(mix(toPrim(near[k.i00]), toPrim(near[k.i10]), k.f.x), mix(toPrim(near[k.i01]), toPrim(near[k.i11]), k.f.x), k.f.y);
     let T = W.w / W.x;
     u = mix(u, W.yz * src.aSpeed, w);
-    a = mix(a, vec4f(src.tAmb * (T - 1.0), clamp(src.fuelK * (T - 1.0), 0.0, 1.0), a.z, 0.0), w);
+    a = mix(a, vec4f(src.tAmb * (T - 1.0), clamp(src.fuelK * (T - 1.0), 0.0, 1.0) * jetMaterial(W, cfd), a.z, 0.0), w);
     b = mix(b, vec4f(0.0, 0.0, clamp(0.5 * (T - 1.0), 0.0, 1.0), 0.0), w);
   }
 

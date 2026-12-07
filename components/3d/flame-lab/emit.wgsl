@@ -12,12 +12,13 @@
 //   hydrolox  almost invisible: faint, the hot Mach disk carries the show
 //
 // Prototype A: inside the shock window the temperature comes straight from
-// the compressible solver, so its diamonds are the solver's own shocks.
+// the compressible solver, so its diamonds are the solver's own shocks.  Its
+// temperatures are scaled to kelvin by kPerT (see flame-lab.ts).
 // Prototype B: the gas solver can't form shocks, so the diamonds are drawn on
 // the flow's material coordinates (age, eta) at the Prandtl-Pack spacing,
 // fading where the jet core has mixed (core), so they bend and break with it.
 import { Gas, bilin, lerp4 } from "./gas-common.wgsl";
-import { Cfd, toPrim, bilinCfd, inWindow } from "./cfd-common.wgsl";
+import { Cfd, toPrim, bilinCfd, inWindow, jetMaterial } from "./cfd-common.wgsl";
 
 struct Emit {
   size: vec2i,       // radiance texels
@@ -33,6 +34,7 @@ struct Emit {
   firstX: f32,       // B: distance to the first Mach disk
   jetU: f32,         // B: exit speed, to turn age into distance
   seam: vec2f,       // A: x range over which the window hands over to the plume
+  kPerT: f32,        // A: kelvin per unit of the solver's temperature above ambient
 }
 
 @group(0) @binding(0) var<uniform> gas: Gas;
@@ -83,6 +85,11 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
   var tK = emit.tAmbK + 1000.0 * a.x;
   var fuel = a.y;
   var core = b.z;
+  // A: gas density relative to the exit's. Glowing soot and gas radiate in
+  // proportion to how much of them there is, so the dense, hot gas behind each
+  // shock shines and the thin, cool gas between them goes dark: most of the
+  // diamonds' contrast. The gas solver downstream doesn't know density (1).
+  var dens = 1.0;
 
   if (emit.mode == 0u) {
     tK += diamonds(b.x, b.y, b.z);
@@ -92,14 +99,19 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
     // hand over to the plume near the window's right end and its top and bottom
     let halfH = 0.5 * f32(cfd.n.y) * cfd.d.y;
     let w = (1.0 - smoothstep(emit.seam.x, emit.seam.y, p.x)) * smoothstep(0.0, 0.12, halfH - abs(p.y));
-    tK = mix(tK, emit.tAmbK * W.w / W.x, w);
-    fuel = mix(fuel, clamp(0.2 * (W.w / W.x - 1.0), 0.0, 1.0), w);
+    tK = mix(tK, emit.tAmbK + emit.kPerT * (W.w / W.x - 1.0), w);
+    fuel = mix(fuel, clamp(0.2 * (W.w / W.x - 1.0), 0.0, 1.0) * jetMaterial(W, cfd), w);
     core = mix(core, 1.0, w);
+    dens = mix(1.0, clamp(W.x * cfd.jetT / cfd.jetP, 0.05, 4.0), w);
   }
 
   let emissivity = emit.gasE * clamp(fuel + 0.3 * a.z, 0.0, 1.0) + emit.sootE * (a.z + emit.baseSoot * fuel);
-  var rad = blackbody(tK) * emissivity;
-  rad += emit.band * emit.bandK * fuel * core * core;
+  let bb = blackbody(tK);
+  var rad = bb * emissivity * dens;
+  // band emission (methalox's blue, hydrolox's faint violet): chemiluminescence
+  // where the exhaust is still reacting, as bright as the gas is hot, so it
+  // keeps the diamonds' contrast instead of washing the plume one colour
+  rad += emit.band * emit.bandK * dot(bb, vec3f(0.2126, 0.7152, 0.0722)) * fuel * core * dens;
   // fade out toward the domain's open edges, so the plume leaves rather than being cut off
   let edge = smoothstep(0.0, 0.45, span.x - p.x) * smoothstep(0.0, 0.12, 0.5 * span.y - abs(p.y));
   textureStore(emission, t, vec4f(rad * edge, 1.0));
