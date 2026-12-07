@@ -109,9 +109,11 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
   let bb = blackbody(tK);
   var rad = bb * emissivity * dens;
   // band emission (methalox's blue, hydrolox's faint violet): chemiluminescence
-  // where the exhaust is still reacting, as bright as the gas is hot, so it
-  // keeps the diamonds' contrast instead of washing the plume one colour
-  rad += emit.band * emit.bandK * dot(bb, vec3f(0.2126, 0.7152, 0.0722)) * fuel * core * dens;
+  // where the exhaust is still reacting. It brightens with temperature, but
+  // less steeply than glowing soot (square root of the thermal brightness), so
+  // the hue moves with temperature: band-coloured where the jet has expanded
+  // and cooled, white-hot behind the shocks, and the diamonds keep their contrast
+  rad += emit.band * emit.bandK * sqrt(dot(bb, vec3f(0.2126, 0.7152, 0.0722))) * fuel * core * dens;
   // fade out toward the domain's open edges, so the plume leaves rather than being cut off
   let edge = smoothstep(0.0, 0.45, span.x - p.x) * smoothstep(0.0, 0.12, 0.5 * span.y - abs(p.y));
   textureStore(emission, t, vec4f(rad * edge, 1.0));

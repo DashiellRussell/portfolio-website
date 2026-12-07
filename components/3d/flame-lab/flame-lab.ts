@@ -134,6 +134,8 @@ interface PresetLook {
   exposure: number
   diamondK: number
   glow: [number, number, number]
+  /** Contrast: a power on the exposed radiance before the tone curve (above 1 widens the gap between hot and cool gas). */
+  gamma: number
   /** AgX look: contrast power and saturation (final.wgsl). */
   power: number
   sat: number
@@ -141,9 +143,9 @@ interface PresetLook {
 
 /** Emissivities per propellant; see emit.wgsl. */
 const PRESETS: Record<Preset, PresetLook> = {
-  kerolox: { gasE: 0.3, sootE: 1.4, baseSoot: 0.5, bandK: 0, band: [0, 0, 0], exposure: 5, diamondK: 700, glow: [1.0, 0.45, 0.12], power: 1.12, sat: 1.0 },
-  methalox: { gasE: 0.2, sootE: 0.12, baseSoot: 0.04, bandK: 0.6, band: [0.22, 0.42, 1.0], exposure: 5, diamondK: 900, glow: [0.6, 0.55, 0.8], power: 1.1, sat: 1.2 },
-  hydrolox: { gasE: 0.06, sootE: 0, baseSoot: 0, bandK: 0.4, band: [0.7, 0.42, 1.0], exposure: 10, diamondK: 1100, glow: [0.6, 0.45, 0.7], power: 1.1, sat: 1.2 },
+  kerolox: { gasE: 0.3, sootE: 1.4, baseSoot: 0.5, bandK: 0, band: [0, 0, 0], exposure: 5, diamondK: 700, glow: [1.0, 0.45, 0.12], gamma: 1.15, power: 1.12, sat: 1.0 },
+  methalox: { gasE: 0.2, sootE: 0.12, baseSoot: 0.04, bandK: 0.6, band: [0.22, 0.42, 1.0], exposure: 4, diamondK: 900, glow: [0.6, 0.55, 0.8], gamma: 1.2, power: 1.1, sat: 1.2 },
+  hydrolox: { gasE: 0.06, sootE: 0, baseSoot: 0, bandK: 0.4, band: [0.7, 0.42, 1.0], exposure: 5, diamondK: 1100, glow: [0.6, 0.45, 0.7], gamma: 1.2, power: 1.1, sat: 1.2 },
 }
 
 /** Exit radius (B), and its shock-cell spacing (Prandtl-Pack) for the procedural diamonds. */
@@ -162,6 +164,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   let preset: Preset = opts.preset ?? "kerolox"
   let jet: JetParams = clampJet({ ...JET_DEFAULT, ...opts.jet })
   let jd = jetDerived(jet)
+  let lookOverride: Partial<PresetLook & { bloom: number }> = {}
   let disposed = false
 
   const linear = sampler(gpu, { minFilter: "linear", magFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
@@ -252,7 +255,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   const radiance = texture(gpu, { kind: "2d", size: [EX, EY], format: "rgba16float", usage: ["storage_binding", "texture_binding"] })
   const centre = storage(gpu, EX * 8)
   const emitValues = () => {
-    const look = PRESETS[preset]
+    const look = { ...PRESETS[preset], ...lookOverride }
     return {
       size: [EX, EY],
       mode: proto === "A" ? 1 : 0,
@@ -299,9 +302,8 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     fit = { origin: [(W - VIEW_W * scale) / 2 - VIEW_X0 * scale, H / 2], scale }
     applyLook()
   }
-  let lookOverride: Partial<PresetLook & { gamma: number; bloom: number }> = {}
   function applyLook() {
-    const look = { gamma: 1.1, bloom: 0.2, ...PRESETS[preset], ...lookOverride }
+    const look = { bloom: 0.2, ...PRESETS[preset], ...lookOverride }
     sceneFx.set({ scene: { origin: fit.origin, scale: fit.scale, jetR: proto === "A" ? jet.radius : JET_R, span: [GX * GH, GY * GH], glow: look.glow } })
     finalFx.set({ fin: { res: view.size, exposure: look.exposure, bloom: look.bloom, bg: [0.004, 0.005, 0.008], gamma: look.gamma, power: look.power, sat: look.sat } })
     emit.set({ emit: emitValues() })
