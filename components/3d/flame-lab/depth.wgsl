@@ -17,6 +17,7 @@ struct Depth {
   time: f32,       // seconds
   flicker: f32,    // flicker depth, 0..1
   flowU: f32,      // how fast the flicker drifts downstream, domain units/s
+  peak: f32,       // soft limit on brightness (luminance), so a far hotter spot stays white-hot without a giant bloom halo
 }
 
 @group(0) @binding(0) var<uniform> depth: Depth;
@@ -78,6 +79,14 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
     let np = vec3f((x - depth.time * depth.flowU) * 14.0, y * 14.0, depth.time * 3.0);
     let fl = 0.65 * vnoise(np) + 0.35 * vnoise(np * 2.1 + 7.3);
     col *= max(1.0 + on * (fl - 0.5), 0.0);
+  }
+  // soft highlight limit: brightness well past white compresses toward peak
+  // (only above a knee at a quarter of it, so ordinary flame is untouched)
+  let lum = dot(col, vec3f(0.2126, 0.7152, 0.0722));
+  let knee = 0.25 * depth.peak;
+  if (lum > knee) {
+    let over = lum - knee;
+    col *= (knee + over / (1.0 + over / (depth.peak - knee))) / lum;
   }
   textureStore(radiance, t, vec4f(col, 1.0));
 }

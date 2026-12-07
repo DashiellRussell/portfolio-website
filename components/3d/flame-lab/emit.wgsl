@@ -113,7 +113,9 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
   // the thermal glow goes as density to the shockPow: 1 for soot-rich kerolox,
   // steeper for the clean propellants, whose glow then gathers behind the
   // shocks (hot orange diamonds) and leaves the expanded gas to the band colour
-  var rad = bb * emissivity * pow(dens, emit.shockPow);
+  // (capped just above what the diamonds reach, so the far harder shock in
+  // front of the pointer doesn't swell into a ball of light)
+  var rad = bb * emissivity * pow(min(dens, 1.8), emit.shockPow);
   // band emission (methalox's blue, hydrolox's faint violet): chemiluminescence
   // where the exhaust is still reacting. It brightens with temperature, but
   // less steeply than glowing soot (square root of the thermal brightness), so

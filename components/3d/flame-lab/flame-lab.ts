@@ -166,7 +166,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   let preset: Preset = opts.preset ?? "kerolox"
   let jet: JetParams = clampJet({ ...JET_DEFAULT, ...opts.jet })
   let jd = jetDerived(jet)
-  let lookOverride: Partial<PresetLook & { bloom: number; flicker: number }> = {}
+  let lookOverride: Partial<PresetLook & { bloom: number; flicker: number; peak: number }> = {}
   let disposed = false
 
   const linear = sampler(gpu, { minFilter: "linear", magFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
@@ -280,7 +280,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   const emitGroups: [number, number] = [Math.ceil(EX / 16), Math.ceil(EY / 8)]
   const emitSpan: [number, number] = [GX * GH, GY * GH]
   const depthAxis = mk(depthAxisShader, "depthAxis", { axis: { size: [EX, EY], span: emitSpan, ease: 0.25 }, emission, centre })
-  const depthValues = (time: number) => ({ size: [EX, EY], span: emitSpan, core: 1.25, rim: 0.4, time, flicker: lookOverride.flicker ?? 0.35, flowU: 4 })
+  const depthValues = (time: number) => ({ size: [EX, EY], span: emitSpan, core: 1.25, rim: 0.4, time, flicker: lookOverride.flicker ?? 0.35, flowU: 4, peak: lookOverride.peak ?? 8 })
   const depthK = mk(depthShader, "depth", { depth: depthValues(0), emission, centre, radiance })
 
   const hdr = { format: "rgba16float" as GPUTextureFormat }
