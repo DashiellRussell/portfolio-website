@@ -58,13 +58,15 @@ fn hash(p: vec2f) -> f32 {
 @fragment
 fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let uv = pos.xy / fin.res;
-  let s = textureSampleLevel(scene, linearSampler, uv, 0.0).rgb;
+  let sc = textureSampleLevel(scene, linearSampler, uv, 0.0);
+  let s = sc.rgb;
   let b = textureSampleLevel(bloom, linearSampler, uv, 0.0).rgb;
   let lin = mix(s, b * 0.2, fin.bloom) * fin.exposure;
   let hdr = pow(max(lin, vec3f(0.0)), vec3f(fin.gamma)) + fin.bg;
   let col = max(agx(hdr) + (hash(pos.xy) - 0.5) / 255.0, vec3f(0.0));
   // premultiplied: as opaque as the brightest channel, so the flame adds its
-  // light over the page and empty sky shows the page through
-  let a = select(1.0, max(col.r, max(col.g, col.b)), fin.alpha > 0.5);
+  // light over the page and empty sky shows the page through; the engine and
+  // its vapour (the scene's alpha) cover it
+  let a = select(1.0, max(max(col.r, max(col.g, col.b)), sc.a), fin.alpha > 0.5);
   return vec4f(col, a);
 }

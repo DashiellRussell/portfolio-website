@@ -183,7 +183,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
   let preset: Preset = opts.preset ?? "kerolox"
   let jet: JetParams = clampJet({ ...JET_DEFAULT, ...opts.jet })
   let jd = jetDerived(jet)
-  let lookOverride: Partial<PresetLook & { bloom: number; flicker: number; peak: number }> = {}
+  let lookOverride: Partial<PresetLook & { bloom: number; flicker: number; peak: number; frost: number; mist: number }> = {}
   let disposed = false
 
   const linear = sampler(gpu, { minFilter: "linear", magFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
@@ -312,6 +312,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
   const upFx = effect(gpu, bloomUpShader, { label: "flame.bloomUp", set: { linearSampler: linear } })
   const finalFx = effect(gpu, finalShader, { label: "flame.final", set: { scene: sceneT, bloom: upT[0], linearSampler: linear } })
 
+  let simTime = 0
   let fit = { origin: [0, 0] as [number, number], scale: 1 }
   function layout() {
     const [W, H] = view.size
@@ -326,9 +327,25 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
     }
     applyLook()
   }
+  // the engine: lit by the plume, frosted by its LOX, colours divided by the exposure
+  const sceneValues = () => {
+    const look = { ...PRESETS[preset], ...lookOverride }
+    return {
+      origin: fit.origin,
+      scale: fit.scale,
+      jetR: proto === "A" ? jet.radius : JET_R,
+      span: [GX * GH, GY * GH],
+      glow: look.glow,
+      invExpo: 1 / look.exposure,
+      time: simTime,
+      frost: lookOverride.frost ?? 1,
+      // the card draws its own vapour layer over the engine
+      mist: lookOverride.mist ?? (opts.anchor ? 0 : 1),
+    }
+  }
   function applyLook() {
     const look = { bloom: 0.2, ...PRESETS[preset], ...lookOverride }
-    sceneFx.set({ scene: { origin: fit.origin, scale: fit.scale, jetR: proto === "A" ? jet.radius : JET_R, span: [GX * GH, GY * GH], glow: look.glow } })
+    sceneFx.set({ scene: sceneValues() })
     finalFx.set({ fin: { res: view.size, exposure: look.exposure, bloom: look.bloom, bg: opts.transparent ? [0, 0, 0] : [0.004, 0.005, 0.008], gamma: look.gamma, power: look.power, sat: look.sat, alpha: opts.transparent ? 1 : 0 } })
     emit.set({ emit: emitValues() })
   }
@@ -359,7 +376,6 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
 
   let cfdSteps = 0
   let gasSteps = 0
-  let simTime = 0
   function stepAll(dtWall: number) {
     // A: whole steps of the compressible solver covering this frame, an even
     // number so the newest state is always in near[0]
@@ -368,6 +384,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
     gasGrid.set({ dt: dtWall / GAS_SUBSTEPS })
     simTime += dtWall
     depthK.set({ depth: depthValues(simTime) })
+    sceneFx.set({ scene: sceneValues() })
     track(
       frame(gpu, (f) =>
         f.computePass({ label: "flame.solve" }, (pass) => {
