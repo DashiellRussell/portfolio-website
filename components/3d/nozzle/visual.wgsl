@@ -21,6 +21,19 @@ struct Vis {
   flipT: f32,   // 0..1 between flipbook frames flipA and flipB
   flipA: u32,
   flipB: u32,
+  // Near the loop's seam each frame fades into the frame that leads into the
+  // loop's start (seamA, seamB, by seamWA, seamWB), so the last frame flows
+  // into the first instead of jumping.
+  seamA: u32,
+  seamB: u32,
+  seamWA: f32,
+  seamWB: f32,
+}
+
+fn flipFrame(uv: vec2f, layer: u32, seam: u32, w: f32) -> vec3f {
+  var c = textureSampleLevel(flip, glowSampler, uv, layer, 0.0).rgb;
+  if (w > 0.0) { c = mix(c, textureSampleLevel(flip, glowSampler, uv, seam, 0.0).rgb, w); }
+  return c;
 }
 
 @group(0) @binding(0) var<uniform> vis: Vis;
@@ -44,8 +57,8 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   }
   if (vis.blend > 0.0) {
     // two neighbouring frames, so playback stays smooth on displays above 60 Hz
-    let a = textureSampleLevel(flip, glowSampler, uv, vis.flipA, 0.0).rgb;
-    let b = textureSampleLevel(flip, glowSampler, uv, vis.flipB, 0.0).rgb;
+    let a = flipFrame(uv, vis.flipA, vis.seamA, vis.seamWA);
+    let b = flipFrame(uv, vis.flipB, vis.seamB, vis.seamWB);
     col = mix(col, mix(a, b, vis.flipT), vis.blend);
   }
   // flicker of the turbulent plume, advected downstream

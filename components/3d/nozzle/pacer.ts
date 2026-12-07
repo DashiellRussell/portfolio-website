@@ -11,11 +11,15 @@
  *    the next frame, so a 120 Hz screen doesn't run the plume twice as fast;
  *  - finds the refresh interval from the frames themselves (a low percentile
  *    of recent intervals: dropped frames only ever make an interval longer);
- *  - backs the step rate off multiplicatively as soon as frames drop or GPU
- *    work starts to queue up (frames submitted but unfinished: the early sign,
- *    a frame or two before the display misses one), and probes back up slowly
- *    after a clean stretch, more slowly still near the rate that last failed,
- *    so it settles just under what the GPU can hold instead of sawing through it.
+ *  - climbs fast until the first sign of trouble (like TCP's slow start: half
+ *    again every 100 ms of clean frames), so a fast GPU is at full speed
+ *    within a fraction of a second;
+ *  - then backs the step rate off multiplicatively as soon as frames drop or
+ *    GPU work starts to queue up (frames submitted but unfinished: the early
+ *    sign, a frame or two before the display misses one), and probes back up
+ *    slowly after a clean stretch, more slowly still near the rate that last
+ *    failed, so it settles just under what the GPU can hold instead of sawing
+ *    through it.
  *
  * Pure logic, so it can be tested without a GPU.
  */
@@ -51,8 +55,10 @@ const BACKOFF = 0.8
 const BACKOFF_MIN = 0.25
 /** About two frames' latency: a cut needs that long to show in the frame times. */
 const COOLDOWN_MS = 150
-/** Clean time before probing up: quick until a rate has failed once, then slower. */
-const PROBE_FREE_MS = 250
+/** Slow start: until a rate has failed once, grow by half every 100 ms of clean frames. */
+const START_MS = 100
+const START_STEP = 1.5
+/** Then: clean time before probing up, and by how much. */
 const PROBE_AFTER_MS = 1000
 const PROBE_STEP = 1.08
 /** Within this fraction of the last rate that dropped frames, probe four times less often. */
@@ -63,6 +69,8 @@ export function createPacer(opts: PacerOptions): Pacer {
   const maxPerFrame = opts.maxPerFrame ?? 240
   let rate = opts.initialRate
   let ceiling = Infinity
+  /** Slow start is over: frames have dropped at least once. */
+  let failed = false
   let carry = 0
   let intervals: number[] = []
   let refreshMs = 1000 / 60
@@ -113,6 +121,7 @@ export function createPacer(opts: PacerOptions): Pacer {
       // two bad frames close together, not one stray hitch (GC, a scroll)
       if (drops >= 2 && sinceBackoffMs > COOLDOWN_MS) {
         ceiling = rate
+        failed = true
         // Vsync rounds a frame that just missed up to two intervals, so only
         // frames later than that say how far over budget the work is: one that
         // took four intervals needs about a third of the work.
@@ -125,10 +134,10 @@ export function createPacer(opts: PacerOptions): Pacer {
         drops = 0
         worstMs = 0
       }
-      const probeAfter =
-        ceiling === Infinity ? PROBE_FREE_MS : rate * PROBE_STEP > ceiling * NEAR_CEILING ? 4 * PROBE_AFTER_MS : PROBE_AFTER_MS
+      const starting = !failed
+      const probeAfter = starting ? START_MS : rate * PROBE_STEP > ceiling * NEAR_CEILING ? 4 * PROBE_AFTER_MS : PROBE_AFTER_MS
       if (cleanMs > probeAfter) {
-        rate *= PROBE_STEP
+        rate *= starting ? START_STEP : PROBE_STEP
         cleanMs = 0
         // a ceiling that held this long was a passing load, not the GPU's limit
         if (rate > ceiling) ceiling = Infinity

@@ -74,8 +74,8 @@ import { qualityProbe, qualityState, subscribeQuality } from "../quality/store"
  *    as many steps as fit a frame and slows the flow, not the frame rate,
  *    when the GPU can't keep up;
  *  - it steps aside while the page scrolls: the browser draws the scrolled
- *    page only once the GPU work queued ahead of it is done, so the warm-up
- *    and the recording wait and a live flow slows until the page is at rest.
+ *    page only once the GPU work queued ahead of it is done, so the solver
+ *    takes a quarter of its steps until the page is at rest.
  */
 
 export interface NozzleOptions {
@@ -152,8 +152,10 @@ const FROST = 0.85
 /** Steps per frame while warming. The page used 900 on screen and 150 off; both now 150 off, 300 on. */
 const WARM_STEPS_PRELOAD = 152 // a multiple of 4: whole local-time-stepping windows
 const WARM_STEPS_ACTIVE = 300
-/** After the last scroll event, the solver keeps yielding to the page this long (ms). */
+/** After the last scroll event, the solver keeps yielding to the page this long (ms)... */
 const SCROLL_QUIET_MS = 200
+/** ...running this fraction of its steps (a multiple of 4 divides the batches evenly). */
+const SCROLL_SHARE = 4
 /** Rows in the per-stage parameter buffer: two RK stages per step, at the largest batch. */
 const MAX_STAGES = 2 * Math.max(MAX_STEPS, MAX_STEPS_LOW, WARM_STEPS_ACTIVE)
 
@@ -166,10 +168,15 @@ const PROJ_SPAN: [number, number] = [3.0, 0.5]
 /**
  * Flipbook: frames recorded, and solver steps between them (one full-speed
  * frame's worth, so playing a frame per 1/60 s matches the live sim at full
- * speed). Frame to frame the flow already jitters with the chamber's pressure
- * flutter, so the loop needs no crossfade at its seam.
+ * speed). The flow at the end of a recording has nothing to do with the flow
+ * at its start, so FLIP_SEAM more frames are recorded past the loop's end:
+ * playback runs frames FLIP_SEAM..FLIP_FRAMES+FLIP_SEAM-1 and dissolves the
+ * last FLIP_SEAM of them into frames 0..FLIP_SEAM-1, the frames that lead
+ * into the loop's first, so it wraps around without a jump (the usual way to
+ * loop a baked simulation).
  */
 const FLIP_FRAMES = 64
+const FLIP_SEAM = 16
 const FLIP_STEPS = MAX_STEPS
 const FLIP_FPS = 60
 /** Sim time to keep solving after the probe lets go, so the gas is back to steady before the loop takes over. */
@@ -334,7 +341,7 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
     const flip = texture(gpu, {
       kind: "2d-array",
       size: FLIP_SIZE,
-      layers: FLIP_FRAMES,
+      layers: FLIP_FRAMES + FLIP_SEAM,
       format: "rgba16float",
       usage: ["storage_binding", "texture_binding"],
     })
@@ -424,6 +431,10 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
           turb: TURB,
           blend: 0,
           flipT: 0,
+          seamA: 0,
+          seamB: 0,
+          seamWA: 0,
+          seamWB: 0,
           flipA: 0,
           flipB: 1,
         },
@@ -466,20 +477,22 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
     let blend = 0
     /** Flipbook playhead, in frames, on the wall clock. */
     let flipClock = 0
-    /** Flipbook frames recorded so far (0..FLIP_FRAMES). */
+    /** Flipbook frames recorded so far (0..FLIP_FRAMES + FLIP_SEAM). */
     let flipCount = 0
     /** Solver steps since the last recorded frame. */
     let recSteps = 0
     /** Sim time before which the flow still carries a probe's disturbance. */
     let calmAt = 0
 
+    /** Whole local-time-stepping windows (every batch starts on a sync step), within the stage buffer. */
+    const steps4 = (n: number) => Math.min(Math.max(4, Math.ceil(n / 4) * 4), MAX_STAGES / 2)
+
     /**
      * Encodes `n` solver steps and a field update into one compute pass, and
      * with `capture` stores the result as the next flipbook frame.
      */
     function solve(n: number, capture = false) {
-      // whole local-time-stepping windows: every frame starts on a sync step
-      n = Math.min(Math.max(4, Math.ceil(n / 4) * 4), MAX_STAGES / 2)
+      n = steps4(n)
       // the host half of each step: the pressure schedule and per-stage values
       let par = parity
       for (let i = 0; i < n; i++) {
@@ -499,7 +512,7 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
       counterStart[1] = globalStep >>> 0
       counters[par].write(counterStart)
       globalStep += n
-      const slot = capture && flipCount < FLIP_FRAMES ? flipCount++ : -1
+      const slot = capture && flipCount < FLIP_FRAMES + FLIP_SEAM ? flipCount++ : -1
       if (slot >= 0) flipStore.set({ cap: { layer: slot } })
       // the GPU half: n dispatches with fixed bindings, nothing set between them
       track(frame(gpu, (f) =>
@@ -517,19 +530,36 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
         })
       ))
       parity = par
+      return n
+    }
+
+    /**
+     * The layers showing playback frame i (0..FLIP_FRAMES): the recorded frame,
+     * and near the end of the loop the one it dissolves into, and by how much.
+     */
+    function flipLayers(i: number) {
+      const layer = FLIP_SEAM + (i % FLIP_FRAMES)
+      const into = layer - FLIP_FRAMES
+      return into >= 0 ? { layer, seam: into, w: into / FLIP_SEAM } : { layer, seam: 0, w: 0 }
     }
 
     function draw(out: Target = view) {
       track(frame(gpu, (f) => {
         const { kernel, groups: pg } = projection
         const fi = Math.floor(flipClock)
+        const a = flipLayers(fi)
+        const b = flipLayers(fi + 1)
         visual.set({
           vis: {
             time: (performance.now() / 1000) * FLOW,
             blend,
-            flipA: fi % FLIP_FRAMES,
-            flipB: (fi + 1) % FLIP_FRAMES,
             flipT: flipClock - fi,
+            flipA: a.layer,
+            flipB: b.layer,
+            seamA: a.seam,
+            seamB: b.seam,
+            seamWA: a.w,
+            seamWB: b.w,
           },
         })
         // the live glow is only projected while it shows: the loop is baked
@@ -661,16 +691,14 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
      * every FLIP_STEPS steps once the flow is calm. Returns the steps taken.
      */
     function record(budget: number) {
-      if (t < calmAt) {
-        solve(budget)
-        return budget
-      }
-      const n = Math.min(budget, FLIP_STEPS - recSteps)
+      if (t < calmAt) return solve(budget)
+      // FLIP_STEPS is a multiple of 4, and so is every batch
+      const n = Math.min(steps4(budget), FLIP_STEPS - recSteps)
       recSteps += n
       const capture = recSteps >= FLIP_STEPS
       if (capture) recSteps = 0
       solve(n, capture)
-      if (flipCount >= FLIP_FRAMES) mode = "loop"
+      if (flipCount >= FLIP_FRAMES + FLIP_SEAM) mode = "loop"
       return n
     }
 
@@ -690,10 +718,10 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
         // off screen: finish the warm-up and the recording gently without
         // drawing, then stop scheduling frames until the card is in view
         last = now
-        if (scrolling) {
-          // the warm-up and the recording can wait for the page to come to rest
-        } else if (mode === "warm") solve(WARM_STEPS_PRELOAD)
-        else if (mode === "record") record(FLIP_STEPS)
+        // smaller batches while the page scrolls, but keep going: the flame
+        // should be formed by the time it scrolls into view
+        if (mode === "warm") solve(scrolling ? WARM_STEPS_PRELOAD / SCROLL_SHARE : WARM_STEPS_PRELOAD)
+        else if (mode === "record") record(scrolling ? FLIP_STEPS / SCROLL_SHARE : FLIP_STEPS)
         else {
           // nobody is watching a live flow: hand straight back to the loop
           if (mode === "live") mode = "loop"
@@ -724,7 +752,7 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
           recSteps = 0
         }
       } else if (mode === "live" && t >= calmAt) {
-        mode = flipCount >= FLIP_FRAMES ? "loop" : "record"
+        mode = flipCount >= FLIP_FRAMES + FLIP_SEAM ? "loop" : "record"
       }
 
       // the solver runs while it is shown, or still fading out under the loop,
@@ -734,11 +762,11 @@ export async function startNozzle(canvas: HTMLCanvasElement, opts: NozzleOptions
       // unfinished means the GPU is more than a whole frame behind
       const behind = inFlight >= 3
       let budget = solving ? pacer.frame(dtMs, behind, mode === "warm" ? WARM_STEPS_ACTIVE * 60 : fullRate()) : 0
-      // while scrolling: the warm-up and the recording wait, a live flow slows
-      if (scrolling) budget = mode === "live" || (mode === "loop" && blend < 1) ? Math.floor(budget / 4) : 0
+      // while scrolling the flow slows, so the page draws first
+      if (scrolling && budget > 0) budget = Math.max(4, Math.floor(budget / SCROLL_SHARE))
       let n = 0
       if (mode === "record") n = record(budget)
-      else if (solving) n = budget
+      else if (solving && budget > 0) n = steps4(budget)
       updateProbe(fdt, n * DT)
       if (n > 0 && mode !== "record") solve(n)
 
