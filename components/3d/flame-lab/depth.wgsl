@@ -3,7 +3,8 @@
 // sight through it. This treats each column of the slice as the cross-section
 // of a jet around its axis (depth-axis.wgsl) and integrates along the ray at
 // distance d from it: I(d) = 2 * integral of e(axis + sign(d) * sqrt(d^2 + z^2)) dz.
-// So the core, seen through the most gas, glows brightest and the edges fade,
+// (out to a depth Z: see below). So the core, seen through the most gas,
+// glows brightest and the edges fade,
 // as in the axisymmetric sim before it, but each side samples only its own
 // half of the slice: the pointer still disturbs only the side it's on.
 // Flicker of the turbulent plume rides on top, advected downstream.
@@ -80,7 +81,11 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
   }
   cs /= n;
   let c = cs.x;
-  let Z = clamp(3.0 * cs.y + 0.06, 0.1, 0.5 * depth.span.y);
+  // How deep the jet is: the core's whole chord, but no more. A blob off the
+  // axis is an eddy, not a ring around the jet, so it shouldn't hang a curtain
+  // of glow down to the axis: capping the depth at Z limits that smear to
+  // about Z^2 / 2d at distance d from the axis.
+  let Z = clamp(2.0 * cs.y + 0.04, 0.08, 0.16);
   // interleaved gradient noise: a fixed jitter per texel
   let j = fract(52.9829189 * fract(dot(vec2f(t), vec2f(0.06711056, 0.00583715))));
 
