@@ -75,6 +75,9 @@ export interface FlameLab {
   /** Changes A's exit state (any subset), live; returns what follows from it. */
   setJet(p: Partial<JetParams>): JetInfo
   jet(): { params: JetParams; info: JetInfo }
+  /** Pauses (false) or resumes the simulation and drawing, e.g. off screen. */
+  setActive(on: boolean): void
+  preset(): Preset
   /** Pointer in canvas CSS px, or null when it leaves. */
   pointer(at: { x: number; y: number } | null): void
   stats(): FlameLabStats
@@ -156,7 +159,21 @@ const CELL_L = 1.306 * 2 * JET_R * Math.sqrt(2.2 * 2.2 - 1)
 
 /* ----------------------------------------------------------------- lab */
 
-export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: Proto; preset?: Preset; jet?: Partial<JetParams> } = {}): Promise<FlameLab> {
+export interface FlameLabOptions {
+  proto?: Proto
+  preset?: Preset
+  jet?: Partial<JetParams>
+  /**
+   * Pin the nozzle exit instead of fitting the whole view: its x as a fraction
+   * of the canvas width (centred vertically), and the canvas width in domain
+   * units. For the site's card, where other layers line up with the engine.
+   */
+  anchor?: { exitX: number; unitsPerWidth: number }
+  /** Draw on a transparent canvas (premultiplied: the flame over whatever is behind it). */
+  transparent?: boolean
+}
+
+export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOptions = {}): Promise<FlameLab> {
   const gpu: Gpu = await init({ powerPreference: "high-performance" })
   gpu.onError((e) => {
     const err = e as { code?: string; message?: string; detail?: unknown }
@@ -170,7 +187,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   let disposed = false
 
   const linear = sampler(gpu, { minFilter: "linear", magFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
-  const view = surface(gpu, canvas, { dpr: Math.min(window.devicePixelRatio || 1, 1.5), alphaMode: "opaque" })
+  const view = surface(gpu, canvas, { dpr: Math.min(window.devicePixelRatio || 1, 1.5), alphaMode: opts.transparent ? "premultiplied" : "opaque" })
 
   /* ---------------------------------------------------- solver buffers */
 
@@ -301,14 +318,18 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     sceneT.resize(view.size)
     downT.forEach((t, i) => t.resize(levelSize(i)))
     upT.forEach((t, i) => t.resize(levelSize(i)))
-    const scale = Math.min(W / VIEW_W, H / VIEW_H)
-    fit = { origin: [(W - VIEW_W * scale) / 2 - VIEW_X0 * scale, H / 2], scale }
+    if (opts.anchor) {
+      fit = { origin: [opts.anchor.exitX * W, H / 2], scale: W / opts.anchor.unitsPerWidth }
+    } else {
+      const scale = Math.min(W / VIEW_W, H / VIEW_H)
+      fit = { origin: [(W - VIEW_W * scale) / 2 - VIEW_X0 * scale, H / 2], scale }
+    }
     applyLook()
   }
   function applyLook() {
     const look = { bloom: 0.2, ...PRESETS[preset], ...lookOverride }
     sceneFx.set({ scene: { origin: fit.origin, scale: fit.scale, jetR: proto === "A" ? jet.radius : JET_R, span: [GX * GH, GY * GH], glow: look.glow } })
-    finalFx.set({ fin: { res: view.size, exposure: look.exposure, bloom: look.bloom, bg: [0.004, 0.005, 0.008], gamma: look.gamma, power: look.power, sat: look.sat } })
+    finalFx.set({ fin: { res: view.size, exposure: look.exposure, bloom: look.bloom, bg: opts.transparent ? [0, 0, 0] : [0.004, 0.005, 0.008], gamma: look.gamma, power: look.power, sat: look.sat, alpha: opts.transparent ? 1 : 0 } })
     emit.set({ emit: emitValues() })
   }
 
@@ -446,6 +467,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   reset()
 
   let raf = 0
+  let active = true
   let last = performance.now()
   const frameTimes: number[] = []
   const encodeTimes: number[] = []
@@ -456,6 +478,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     last = now
     frameTimes.push(now)
     while (frameTimes.length && frameTimes[0]! < now - 1000) frameTimes.shift()
+    if (!active) return
     // don't queue work faster than the GPU finishes it
     if (inFlight >= 4) return
     const t0 = performance.now()
@@ -487,6 +510,10 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
     pointer(at) {
       pointerAt = at
     },
+    setActive(on) {
+      active = on
+    },
+    preset: () => preset,
     stats() {
       const sorted = [...encodeTimes].sort((a, b) => a - b)
       const fps = frameTimes.length

@@ -5,6 +5,7 @@ import { Canvas, useFrame, useThree, type ThreeElements } from "@react-three/fib
 import * as THREE from "three"
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js"
 import { NozzleSim, NOZZLE_BG } from "./nozzle-sim"
+import { FlameCard } from "./flame-card"
 import { useOnScreenActive } from "@/components/space/on-screen"
 import { useIsMobile } from "@/components/space/use-mobile"
 import { Prewarm, fastShaders } from "./prewarm"
@@ -543,8 +544,13 @@ export function RocketRange() {
     )
   return (
     <div style={{ position: "absolute", inset: 0, background: `#${NOZZLE_BG}` }}>
-      <NozzleSim
+      <FlameCard
         active={active}
+        // the exit plane where the old sim put it (X_EXIT of a 3-unit-wide
+        // window), scaled so its exit diameter (0.192 sim units) matches the
+        // flame's (0.16 domain units)
+        exitX={X_EXIT / 3}
+        unitsPerWidth={(3 * 0.16) / 0.192}
         style={{
           position: "absolute",
           left: `${SIM_BOX.left * 100}%`,

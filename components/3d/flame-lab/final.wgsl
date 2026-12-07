@@ -15,6 +15,7 @@ struct Final {
   // applied on the curve's output, so the flame keeps its colour as it brightens
   power: f32,
   sat: f32,
+  alpha: f32,       // 1: premultiplied alpha out (a transparent canvas), 0: opaque
 }
 
 @group(0) @binding(0) var<uniform> fin: Final;
@@ -61,6 +62,9 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let b = textureSampleLevel(bloom, linearSampler, uv, 0.0).rgb;
   let lin = mix(s, b * 0.2, fin.bloom) * fin.exposure;
   let hdr = pow(max(lin, vec3f(0.0)), vec3f(fin.gamma)) + fin.bg;
-  let col = agx(hdr) + (hash(pos.xy) - 0.5) / 255.0;
-  return vec4f(col, 1.0);
+  let col = max(agx(hdr) + (hash(pos.xy) - 0.5) / 255.0, vec3f(0.0));
+  // premultiplied: as opaque as the brightest channel, so the flame adds its
+  // light over the page and empty sky shows the page through
+  let a = select(1.0, max(col.r, max(col.g, col.b)), fin.alpha > 0.5);
+  return vec4f(col, a);
 }
