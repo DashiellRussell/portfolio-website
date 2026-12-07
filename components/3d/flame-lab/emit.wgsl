@@ -35,6 +35,7 @@ struct Emit {
   jetU: f32,         // B: exit speed, to turn age into distance
   seam: vec2f,       // A: x range over which the window hands over to the plume
   kPerT: f32,        // A: kelvin per unit of the solver's temperature above ambient
+  shockPow: f32,     // A: power of the density on the thermal glow (see below)
 }
 
 @group(0) @binding(0) var<uniform> gas: Gas;
@@ -88,8 +89,10 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
   // A: gas density relative to the exit's. Glowing soot and gas radiate in
   // proportion to how much of them there is, so the dense, hot gas behind each
   // shock shines and the thin, cool gas between them goes dark: most of the
-  // diamonds' contrast. The gas solver downstream doesn't know density (1).
-  var dens = 1.0;
+  // diamonds' contrast. The gas solver downstream doesn't know density: its
+  // plume has expanded and mixed with air, so it counts as thinner than the exit.
+  let farDens = 0.7;
+  var dens = farDens;
 
   if (emit.mode == 0u) {
     tK += diamonds(b.x, b.y, b.z);
@@ -102,18 +105,23 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u) {
     tK = mix(tK, emit.tAmbK + emit.kPerT * (W.w / W.x - 1.0), w);
     fuel = mix(fuel, clamp(0.2 * (W.w / W.x - 1.0), 0.0, 1.0) * jetMaterial(W, cfd), w);
     core = mix(core, 1.0, w);
-    dens = mix(1.0, clamp(W.x * cfd.jetT / cfd.jetP, 0.05, 4.0), w);
+    dens = mix(farDens, clamp(W.x * cfd.jetT / cfd.jetP, 0.05, 4.0), w);
   }
 
   let emissivity = emit.gasE * clamp(fuel + 0.3 * a.z, 0.0, 1.0) + emit.sootE * (a.z + emit.baseSoot * fuel);
   let bb = blackbody(tK);
-  var rad = bb * emissivity * dens;
+  // the thermal glow goes as density to the shockPow: 1 for soot-rich kerolox,
+  // steeper for the clean propellants, whose glow then gathers behind the
+  // shocks (hot orange diamonds) and leaves the expanded gas to the band colour
+  var rad = bb * emissivity * pow(dens, emit.shockPow);
   // band emission (methalox's blue, hydrolox's faint violet): chemiluminescence
   // where the exhaust is still reacting. It brightens with temperature, but
   // less steeply than glowing soot (square root of the thermal brightness), so
   // the hue moves with temperature: band-coloured where the jet has expanded
-  // and cooled, white-hot behind the shocks, and the diamonds keep their contrast
-  rad += emit.band * emit.bandK * sqrt(dot(bb, vec3f(0.2126, 0.7152, 0.0722))) * fuel * core * dens;
+  // and cooled, white-hot behind the shocks, and the diamonds keep their contrast;
+  // and less steeply with density than the thermal glow, so the shocks glow in
+  // the thermal colour (orange) rather than a band-tinted pink
+  rad += emit.band * emit.bandK * sqrt(dot(bb, vec3f(0.2126, 0.7152, 0.0722)) * dens) * fuel * core;
   // fade out toward the domain's open edges, so the plume leaves rather than being cut off
   let edge = smoothstep(0.0, 0.45, span.x - p.x) * smoothstep(0.0, 0.12, 0.5 * span.y - abs(p.y));
   textureStore(emission, t, vec4f(rad * edge, 1.0));

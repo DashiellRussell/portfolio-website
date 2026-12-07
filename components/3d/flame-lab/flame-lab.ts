@@ -134,6 +134,8 @@ interface PresetLook {
   exposure: number
   diamondK: number
   glow: [number, number, number]
+  /** Power of the gas density on the thermal glow: above 1 the glow gathers behind the shocks, where the gas is squeezed, and leaves the expanded gas to the band colour. */
+  shockPow: number
   /** Contrast: a power on the exposed radiance before the tone curve (above 1 widens the gap between hot and cool gas). */
   gamma: number
   /** AgX look: contrast power and saturation (final.wgsl). */
@@ -143,9 +145,9 @@ interface PresetLook {
 
 /** Emissivities per propellant; see emit.wgsl. */
 const PRESETS: Record<Preset, PresetLook> = {
-  kerolox: { gasE: 0.3, sootE: 1.4, baseSoot: 0.5, bandK: 0, band: [0, 0, 0], exposure: 5, diamondK: 700, glow: [1.0, 0.45, 0.12], gamma: 1.15, power: 1.12, sat: 1.0 },
-  methalox: { gasE: 0.2, sootE: 0.12, baseSoot: 0.04, bandK: 0.6, band: [0.22, 0.42, 1.0], exposure: 4, diamondK: 900, glow: [0.6, 0.55, 0.8], gamma: 1.2, power: 1.1, sat: 1.2 },
-  hydrolox: { gasE: 0.06, sootE: 0, baseSoot: 0, bandK: 0.4, band: [0.7, 0.42, 1.0], exposure: 5, diamondK: 1100, glow: [0.6, 0.45, 0.7], gamma: 1.2, power: 1.1, sat: 1.2 },
+  kerolox: { gasE: 0.3, sootE: 1.4, baseSoot: 0.5, bandK: 0, band: [0, 0, 0], exposure: 5, diamondK: 700, glow: [1.0, 0.45, 0.12], shockPow: 1, gamma: 1.15, power: 1.12, sat: 1.0 },
+  methalox: { gasE: 1.6, sootE: 0.12, baseSoot: 0.04, bandK: 0.6, band: [0.22, 0.42, 1.0], exposure: 5, diamondK: 900, glow: [0.6, 0.55, 0.8], shockPow: 3.5, gamma: 1.2, power: 1.1, sat: 1.45 },
+  hydrolox: { gasE: 0.06, sootE: 0, baseSoot: 0, bandK: 0.4, band: [0.7, 0.42, 1.0], exposure: 5, diamondK: 1100, glow: [0.6, 0.45, 0.7], shockPow: 2, gamma: 1.2, power: 1.1, sat: 1.2 },
 }
 
 /** Exit radius (B), and its shock-cell spacing (Prandtl-Pack) for the procedural diamonds. */
@@ -164,7 +166,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
   let preset: Preset = opts.preset ?? "kerolox"
   let jet: JetParams = clampJet({ ...JET_DEFAULT, ...opts.jet })
   let jd = jetDerived(jet)
-  let lookOverride: Partial<PresetLook & { bloom: number }> = {}
+  let lookOverride: Partial<PresetLook & { bloom: number; flicker: number }> = {}
   let disposed = false
 
   const linear = sampler(gpu, { minFilter: "linear", magFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
@@ -271,14 +273,15 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: { proto?: P
       jetU: JET_U,
       seam: SEAM,
       kPerT: A_K_PER_T,
+      shockPow: look.shockPow,
     }
   }
   const emit = mk(emitShader, "emit", { gas: gasGrid, emit: emitValues(), cfd: cfdGrid, sa: sa[0], sb: sb[0], near: near[0], lut, emission })
   const emitGroups: [number, number] = [Math.ceil(EX / 16), Math.ceil(EY / 8)]
   const emitSpan: [number, number] = [GX * GH, GY * GH]
   const depthAxis = mk(depthAxisShader, "depthAxis", { axis: { size: [EX, EY], span: emitSpan, ease: 0.25 }, emission, centre })
-  const depthValues = (time: number) => ({ size: [EX, EY], span: emitSpan, norm: 1 / (2 * 0.08), time, flicker: 0.35, flowU: 4, crisp: 0.35 })
-  const depthK = mk(depthShader, "depth", { depth: depthValues(0), emission, linearSampler: linear, centre, radiance })
+  const depthValues = (time: number) => ({ size: [EX, EY], span: emitSpan, core: 1.25, rim: 0.4, time, flicker: lookOverride.flicker ?? 0.35, flowU: 4 })
+  const depthK = mk(depthShader, "depth", { depth: depthValues(0), emission, centre, radiance })
 
   const hdr = { format: "rgba16float" as GPUTextureFormat }
   const sceneT = target(gpu, { size: view.size, ...hdr })
