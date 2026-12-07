@@ -23,7 +23,8 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let p = vec2f(pos.x - scene.origin.x, scene.origin.y - pos.y) / scene.scale;
   var col = vec3f(0.0);
   if (p.x >= 0.0 && p.x <= scene.span.x && abs(p.y) <= 0.5 * scene.span.y) {
-    let uv = vec2f(p.x / scene.span.x, 0.5 - p.y / scene.span.y);
+    // radiance rows run bottom to top (row 0 at y = -span.y / 2), like the solver grids
+    let uv = vec2f(p.x / scene.span.x, 0.5 + p.y / scene.span.y);
     col = textureSampleLevel(radiance, linearSampler, uv, 0.0).rgb;
   }
   // engine: bell from the throat to the exit, chamber behind it
