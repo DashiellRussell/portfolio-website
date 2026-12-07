@@ -50,6 +50,7 @@ import bloomDownShader from "./bloom-down.wgsl"
 import bloomUpShader from "./bloom-up.wgsl"
 import finalShader from "./final.wgsl"
 import { blackbodyLut } from "./blackbody"
+import { qualityState, subscribeQuality } from "../quality/store"
 import { AX, AY, ADX, ADY, SEAM, JET_DEFAULT, clampJet, jetDerived, type JetInfo, type JetParams } from "./jet"
 
 export type { JetInfo, JetParams }
@@ -119,6 +120,7 @@ const JET_U = 5
 /** Gas substeps per frame (even), and red-black SOR sweeps of the pressure per substep. */
 const GAS_SUBSTEPS = 2
 const SOR_SWEEPS = 30
+const SOR_SWEEPS_LITE = 16
 const SOR_OMEGA = 1.85
 /** The view: from the chamber's back (-0.56) to the end of the gas grid. */
 const VIEW_X0 = -0.56
@@ -167,8 +169,19 @@ export interface FlameLabOptions {
    * Pin the nozzle exit instead of fitting the whole view: its x as a fraction
    * of the canvas width (centred vertically), and the canvas width in domain
    * units. For the site's card, where other layers line up with the engine.
+   * With `vertical`: the exit's distance from the top in canvas widths
+   * (centred horizontally, so the engine's place doesn't depend on the
+   * card's height), and the canvas width in domain units across the jet.
    */
   anchor?: { exitX: number; unitsPerWidth: number }
+  /** Portrait: the engine at the top firing down the canvas (phones). */
+  vertical?: boolean
+  /**
+   * Lighter for phones: the canvas at 1x and fewer pressure sweeps (the gas
+   * is a little less incompressible). Also taken when the site's render
+   * quality is Low.
+   */
+  lite?: boolean
   /** Draw on a transparent canvas (premultiplied: the flame over whatever is behind it). */
   transparent?: boolean
 }
@@ -187,7 +200,12 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
   let disposed = false
 
   const linear = sampler(gpu, { minFilter: "linear", magFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
-  const view = surface(gpu, canvas, { dpr: Math.min(window.devicePixelRatio || 1, 1.5), alphaMode: opts.transparent ? "premultiplied" : "opaque" })
+  let lite = !!opts.lite || qualityState().effective === "low"
+  const sorSweeps = () => (lite ? SOR_SWEEPS_LITE : SOR_SWEEPS)
+  const vertical = !!opts.vertical
+  // the site going Low mid-visit lightens the solver (the canvas keeps its resolution)
+  const offQuality = subscribeQuality((q) => void (lite ||= q.effective === "low"))
+  const view = surface(gpu, canvas, { dpr: Math.min(window.devicePixelRatio || 1, lite ? 1 : 1.5), alphaMode: opts.transparent ? "premultiplied" : "opaque" })
 
   /* ---------------------------------------------------- solver buffers */
 
@@ -320,7 +338,12 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
     downT.forEach((t, i) => t.resize(levelSize(i)))
     upT.forEach((t, i) => t.resize(levelSize(i)))
     if (opts.anchor) {
-      fit = { origin: [opts.anchor.exitX * W, H / 2], scale: W / opts.anchor.unitsPerWidth }
+      fit = vertical
+        ? { origin: [W / 2, opts.anchor.exitX * W], scale: W / opts.anchor.unitsPerWidth }
+        : { origin: [opts.anchor.exitX * W, H / 2], scale: W / opts.anchor.unitsPerWidth }
+    } else if (vertical) {
+      const scale = Math.min(H / VIEW_W, W / VIEW_H)
+      fit = { origin: [W / 2, (H - VIEW_W * scale) / 2 - VIEW_X0 * scale], scale }
     } else {
       const scale = Math.min(W / VIEW_W, H / VIEW_H)
       fit = { origin: [(W - VIEW_W * scale) / 2 - VIEW_X0 * scale, H / 2], scale }
@@ -341,6 +364,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
       frost: lookOverride.frost ?? 1,
       // the card draws its own vapour layer over the engine
       mist: lookOverride.mist ?? (opts.anchor ? 0 : 1),
+      down: vertical ? 1 : 0,
     }
   }
   function applyLook() {
@@ -401,7 +425,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
             pass.dispatch(curlK[k]!, gasGroups[0], gasGroups[1])
             pass.dispatch(confine[k]!, gasGroups[0], gasGroups[1])
             pass.dispatch(divK[k]!, gasGroups[0], gasGroups[1])
-            for (let j = 0; j < SOR_SWEEPS; j++) {
+            for (let j = 0, n = sorSweeps(); j < n; j++) {
               pass.dispatch(sor[0]!, sorGroups[0], sorGroups[1])
               pass.dispatch(sor[1]!, sorGroups[0], sorGroups[1])
             }
@@ -450,7 +474,10 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
   let manualProbe = false
   function toDomain(at: { x: number; y: number }): [number, number] {
     const k = view.size[0] / Math.max(1, canvas.clientWidth)
-    return [(at.x * k - fit.origin[0]) / fit.scale, (fit.origin[1] - at.y * k) / fit.scale]
+    const dx = at.x * k - fit.origin[0]
+    const dy = at.y * k - fit.origin[1]
+    // vertical: downstream is down the canvas, +y to the right (as scene.wgsl)
+    return vertical ? [dy / fit.scale, dx / fit.scale] : [dx / fit.scale, -dy / fit.scale]
   }
   function updateProbe(dt: number) {
     if (!manualProbe) {
@@ -534,7 +561,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
     stats() {
       const sorted = [...encodeTimes].sort((a, b) => a - b)
       const fps = frameTimes.length
-      const gasCells = GAS_SUBSTEPS * cells * (8 + SOR_SWEEPS)
+      const gasCells = GAS_SUBSTEPS * cells * (8 + sorSweeps())
       const cfdCells = cfdSteps * 2 * AX * AY
       return {
         fps,
@@ -573,6 +600,7 @@ export async function startFlameLab(canvas: HTMLCanvasElement, opts: FlameLabOpt
       if (disposed) return
       disposed = true
       cancelAnimationFrame(raf)
+      offQuality()
       offResize()
       gpu.dispose()
     },

@@ -19,6 +19,7 @@ struct Scene {
   time: f32,       // seconds, for the vapour
   frost: f32,      // 0..1
   mist: f32,       // 0..1: cold vapour sinking off the engine
+  down: f32,       // 1: portrait, the jet firing down the canvas (+y to the right)
 }
 
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -100,7 +101,8 @@ fn shade(n: vec3f, base: vec3f, rough: f32, metal: f32, plume: f32) -> vec3f {
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let p = vec2f(pos.x - scene.origin.x, scene.origin.y - pos.y) / scene.scale;
+  let d = pos.xy - scene.origin;
+  let p = select(vec2f(d.x, -d.y), d.yx, scene.down > 0.5) / scene.scale;
   var col = vec3f(0.0);
   if (p.x >= 0.0 && p.x <= scene.span.x && abs(p.y) <= 0.5 * scene.span.y) {
     // radiance rows run bottom to top (row 0 at y = -span.y / 2), like the solver grids
@@ -122,7 +124,7 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   // fine detail fades out where it would be under ~3 px (it would only alias)
   let lod = ss(0.5, 0.2, 12.0 * px);
   let fn0 = fbm(fp);
-  let under = ss(0.3, -1.1, u.y);
+  let under = select(ss(0.3, -1.1, u.y), 0.5, scene.down > 0.5);
   let cover = ss(0.3, 0.6, along * (0.55 + 0.5 * fn0) + under * 0.22 * along) * scene.frost;
 
   var r = outerR(u.x);
@@ -182,8 +184,8 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     }
   }
 
-  // icicles hanging off the frosted underside
-  if (scene.frost > 0.0 && u.y < 0.0 && u.x > XI - DOME && u.x < XT) {
+  // icicles hanging off the frosted underside (not in portrait, where that side isn't down)
+  if (scene.frost > 0.0 && scene.down < 0.5 && u.y < 0.0 && u.x > XI - DOME && u.x < XT) {
     let cell = floor(u.x * 5.0);
     let h = hash(vec2f(cell, 7.0));
     let cx = (cell + 0.3 + 0.4 * hash(vec2f(cell, 3.0))) / 5.0;

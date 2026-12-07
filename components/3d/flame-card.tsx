@@ -14,17 +14,23 @@ import { NozzleSim } from "./nozzle-sim"
  * overlay expects the engine (`exitX`, `unitsPerWidth`: the old sim's exit
  * plane a sixth of the way across, at its exit diameter). Falls back to the
  * old nozzle sim (and its WebGL page) where WebGPU isn't available.
+ *
+ * `vertical` (phones): the engine at the top firing down the card, `exitX`
+ * then being the exit's distance from the top in canvas widths and
+ * `unitsPerWidth` the width across the jet; the solver runs lighter there.
  */
 export function FlameCard({
   style,
   active = true,
   exitX,
   unitsPerWidth,
+  vertical = false,
 }: {
   style?: React.CSSProperties
   active?: boolean
   exitX: number
   unitsPerWidth: number
+  vertical?: boolean
 }) {
   const [failed, setFailed] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -41,7 +47,7 @@ export function FlameCard({
     let cancelled = false
     // loaded with the card, so pages without it never download vgpu
     import("./flame-lab/flame-lab")
-      .then(({ startFlameLab }) => startFlameLab(el, { proto: "A", preset: "methalox", anchor: { exitX, unitsPerWidth }, transparent: true }))
+      .then(({ startFlameLab }) => startFlameLab(el, { proto: "A", preset: "methalox", anchor: { exitX, unitsPerWidth }, transparent: true, vertical, lite: vertical }))
       .then((l) => {
         if (cancelled) return l.dispose()
         lab.current = l
@@ -57,7 +63,7 @@ export function FlameCard({
       lab.current?.dispose()
       lab.current = null
     }
-  }, [failed, exitX, unitsPerWidth])
+  }, [failed, exitX, unitsPerWidth, vertical])
 
   useEffect(() => {
     latest.current = active
@@ -107,7 +113,7 @@ export function FlameCard({
     }
   }, [active, failed])
 
-  if (failed) return <NozzleSim style={style} active={active} />
+  if (failed) return <NozzleSim style={style} active={active} vertical={vertical} />
   return <canvas ref={canvas} aria-hidden="true" data-flame-card="" style={{ display: "block", pointerEvents: "none", ...style }} />
 }
 

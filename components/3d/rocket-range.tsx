@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef } from "react"
 import { Canvas, useFrame, useThree, type ThreeElements } from "@react-three/fiber"
 import * as THREE from "three"
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js"
-import { NozzleSim, NOZZLE_BG } from "./nozzle-sim"
+import { NOZZLE_BG } from "./nozzle-sim"
 import { FlameCard } from "./flame-card"
 import { useOnScreenActive } from "@/components/space/on-screen"
 import { useIsMobile } from "@/components/space/use-mobile"
@@ -527,10 +527,14 @@ export function RocketRange() {
   if (mobile)
     return (
       <div style={{ position: "absolute", inset: 0, background: `#${NOZZLE_BG}` }}>
-        <NozzleSim
+        <FlameCard
           key="vertical"
           vertical
           active={active}
+          // the injector just below the top edge, the exit a seventh of the
+          // card's width across, so a few shock cells fit above the copy
+          exitX={0.46}
+          unitsPerWidth={1.1}
           style={{
             position: "absolute",
             inset: 0,
