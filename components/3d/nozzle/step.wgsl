@@ -8,12 +8,27 @@
 // the tile from those, so the intermediate state never leaves the workgroup
 // and a step costs one dispatch instead of two. Every face flux of a stage is
 // solved once and shared by the two cells it separates.
+//
+// Not every tile steps every step:
+//  - sleeping tiles: a tile that a step left exactly as it was costs nothing
+//    until a changing neighbour wakes it, like the dirty chunks of a
+//    falling-sand game or a physics engine's sleeping bodies;
+//  - local time stepping, the time half of adaptive mesh refinement: the
+//    global step is sized for the supersonic core (signal speed ~7), but the
+//    air around the plume carries signals at ~1.2. A tile whose neighbourhood
+//    is that slow sits at level 1 or 2 and takes one step of 2 or 4 dt every
+//    2 or 4 steps, at the same CFL number as the core.
+// Every tile's workgroup is dispatched and decides for itself from its
+// neighbours' flags of the previous step (decide() below). One that has
+// nothing to do exits at once, so the solver stays at one dispatch per step:
+// a separate scheduling pass would triple the dispatches, and at ~120 steps a
+// frame their fixed cost is what a fast GPU would notice.
 
-import { GAM, RE, XE, Grid, ss, solidAt, reservoirAt, toPrim, toCons, vnoise, ghostCell, isSolidCell } from "./common.wgsl";
+import { GAM, RE, XE, Grid, Probe, TX, TY, tileGrid, ss, solidAt, reservoirAt, toPrim, toCons, vnoise, ghostCell, isSolidCell } from "./common.wgsl";
 
 // What changes from stage to stage is uploaded once per frame, two rows per
 // step, and each dispatch finds its rows through a step counter kept on the
-// GPU: it reads `counterIn` and writes the next index to `counterOut`, and the
+// GPU: it reads `counterIn` and writes the next value to `counterOut`, and the
 // next dispatch binds them the other way round. So the CPU encodes a frame's
 // steps without a single set() between them.
 struct StageParams {
@@ -23,27 +38,43 @@ struct StageParams {
   pad: f32,
 }
 
+// Per tile, written by every step for the next one (two buffers, swapped like
+// the state): x = changed (bit 0) | level (bits 1-2) | stepped (bit 3),
+// y = fastest signal speed |u| + c in the tile after its last update, f32 bits.
+const CHANGED_BIT: u32 = 1u;
+const STEPPED_BIT: u32 = 8u;
+
+struct Sched {
+  everyTile: u32,  // 1: step every tile (the dense solver, for comparisons)
+  lts: u32,        // 0: every tile at level 0 (no local time stepping)
+}
+
 @group(0) @binding(0) var<uniform> grid: Grid;
 @group(0) @binding(2) var<storage, read> src: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> dst: array<vec4f>;
 @group(0) @binding(6) var<storage, read> params: array<StageParams>;
-@group(0) @binding(7) var<storage, read> counterIn: array<u32>;
-@group(0) @binding(8) var<storage, read_write> counterOut: array<u32>;
+// [step within this frame, global step since ignition]
+@group(0) @binding(7) var<storage, read> counterIn: array<u32, 2>;
+@group(0) @binding(8) var<storage, read_write> counterOut: array<u32, 2>;
+@group(0) @binding(9) var<storage, read> tileIn: array<vec2u>;
+@group(0) @binding(10) var<storage, read_write> tileOut: array<vec2u>;
+@group(0) @binding(11) var<uniform> sched: Sched;
 
-// The visitor's pointer, as a probe stuck into the flow: inside its radius the
-// gas is dragged toward the probe's own velocity (Brinkman penalisation), so a
-// still cursor is an obstacle the supersonic jet has to shock around, and a
-// moving one sweeps the plume along with it. Axisymmetric, so it acts as a ring.
-struct Probe {
-  pos: vec2f,      // (x, r) in sim units
-  vel: vec2f,      // sim units per sim time
-  radius: f32,
-  strength: f32,   // 0 = no pointer, 1 = fully on
-}
 @group(0) @binding(5) var<uniform> probe: Probe;
 
-const TX: i32 = 16;
-const TY: i32 = 8;
+// A tile whose cells all moved by no more than this in a step (relative to
+// each conserved quantity's own size, plus one) counts as still. Zero: only
+// air that is exactly at rest sleeps, so sleeping never changes the result.
+// Anything above zero freezes slow but real flow (the global step is tiny next
+// to how fast that air evolves); slow air is local time stepping's job.
+override ACT_EPS: f32 = 0.0;
+
+// The global step's signal speed (SMAX in nozzle-gpu.ts), and the share of it
+// a level may use: speeds change within a level's window, so a level-2 tile
+// needs its neighbourhood under 0.8 x SMAX / 4.
+override SMAX: f32 = 7.0;
+const MARGIN: f32 = 0.8;
+
 const THREADS: i32 = 128;   // TX * TY
 
 // Regions, all row-major, as offsets from the tile origin:
@@ -65,6 +96,10 @@ const A: i32 = 0;
 const B: i32 = 384;
 var<workgroup> S: array<vec4f, 896>;
 var<workgroup> SOL: array<u32, 384>; // R0 wall flags
+var<workgroup> CHANGED: atomic<u32>;
+var<workgroup> FASTEST: atomic<u32>;
+var<workgroup> ACTION: u32;
+var<workgroup> LEVEL: u32;
 
 fn vl(a: vec4f, b: vec4f) -> vec4f {
   return (a * abs(b) + abs(a) * b) / (abs(a) + abs(b) + 1e-20);
@@ -147,7 +182,7 @@ fn faceFlux(a: i32, d: i32, sa: i32, sd: i32, ax: i32) -> vec4f {
 
 // The cell update shared by both stages: a * U0 + b * (U + dt L(U)), with the
 // reservoir, walls, lip forcing and pointer probe of the reference.
-fn update(c: vec2i, U0: vec4f, U: vec4f, W: vec4f, Fe: vec4f, Fw: vec4f, Gn: vec4f, Gs: vec4f, a: f32, b: f32, sp: StageParams) -> vec4f {
+fn update(c: vec2i, U0: vec4f, U: vec4f, W: vec4f, Fe: vec4f, Fw: vec4f, Gn: vec4f, Gs: vec4f, a: f32, b: f32, sp: StageParams, dt: f32) -> vec4f {
   let p = (vec2f(c) + 0.5) * grid.h;
   if (solidAt(p)) { return U0; }
   if (reservoirAt(p)) {
@@ -158,11 +193,11 @@ fn update(c: vec2i, U0: vec4f, U: vec4f, W: vec4f, Fe: vec4f, Fw: vec4f, Gn: vec
   // axisymmetric source: -(1/r) * (rho v, rho u v, rho v^2, v (E+p))
   let srcTerm = vec4f(W.x * W.z, W.x * W.y * W.z, W.x * W.z * W.z, W.z * (U.w + W.w)) / p.y;
   let Ln = -(Fe - Fw) / grid.h - (Gn - Gs) / grid.h - srcTerm;
-  var Un = a * U0 + b * (U + grid.dt * Ln);
+  var Un = a * U0 + b * (U + dt * Ln);
   // seed the lip shear layer with small random radial forcing so it rolls up and wanders
   let lip = ss(0.03, 0.0, abs(p.y - RE)) * ss(XE - 0.01, XE + 0.01, p.x) * ss(XE + 0.09, XE + 0.02, p.x);
   if (lip > 0.0) {
-    Un.z += b * grid.dt * sp.turb * lip * Un.x * 24.0 * (vnoise(vec3f(p * 60.0, sp.time * 40.0)) - 0.5);
+    Un.z += b * dt * sp.turb * lip * Un.x * 24.0 * (vnoise(vec3f(p * 60.0, sp.time * 40.0)) - 0.5);
   }
   if (probe.strength > 0.0) {
     let w = ss(probe.radius, probe.radius * 0.45, distance(p, probe.pos)) * probe.strength;
@@ -222,19 +257,102 @@ fn ringCell(h: i32) -> i32 {
   return (2 + k / 4) * W1 + select(16 + col, col, col < 2);
 }
 
+const IDLE: u32 = 0u;
+const STEP: u32 = 1u;
+const COPY: u32 = 2u;
+
+fn probeNear(t: vec2i, margin: f32) -> bool {
+  if (probe.strength <= 0.0) { return false; }
+  let size = vec2f(f32(TX), f32(TY)) * grid.h;
+  let lo = vec2f(t) * size;
+  let nearest = clamp(probe.pos, lo, lo + size);
+  return distance(nearest, probe.pos) < probe.radius + margin;
+}
+
+// Fastest signal speed over the tiles within `r` of t.
+fn fastestAround(t: vec2i, g: vec2i, r: i32) -> f32 {
+  var v = 0.0;
+  for (var dy = -r; dy <= r; dy++) {
+    for (var dx = -r; dx <= r; dx++) {
+      let q = t + vec2i(dx, dy);
+      if (all(q >= vec2i(0)) && all(q < g)) { v = max(v, bitcast<f32>(tileIn[q.y * g.x + q.x].y)); }
+    }
+  }
+  return v;
+}
+
+// A tile's time-step level, chosen on sync steps (every 4th, when every tile
+// is at the same time). Level 2 looks two tiles out and level 1 one, so
+// neighbouring tiles never differ by more than one level.
+fn levelFor(t: vec2i, g: vec2i) -> u32 {
+  if (sched.lts == 0u) { return 0u; }
+  // the probe drags gas up to jet speed: keep it, and the tiles around it, fine
+  if (probeNear(t, 2.0 * f32(TX) * grid.h)) { return 0u; }
+  if (fastestAround(t, g, 2) * 4.0 <= SMAX * MARGIN) { return 2u; }
+  if (fastestAround(t, g, 1) * 2.0 <= SMAX * MARGIN) { return 1u; }
+  return 0u;
+}
+
+// What this tile does this step: step if it, a neighbour, or the probe moved
+// and its level is due; copy if it took a long step on the previous one (so
+// the other ping-pong buffer has its newest state for neighbours to read);
+// otherwise nothing.
+fn decide(t: vec2i, g: vec2i, step: u32) -> vec2u {
+  let own = tileIn[t.y * g.x + t.x].x;
+  var L = (own >> 1u) & 3u;
+  if ((step & 3u) == 0u) { L = levelFor(t, g); }
+  var awake = sched.everyTile != 0u || probeNear(t, grid.h);
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      let q = t + vec2i(dx, dy);
+      if (all(q >= vec2i(0)) && all(q < g)) { awake = awake || (tileIn[q.y * g.x + q.x].x & CHANGED_BIT) != 0u; }
+    }
+  }
+  let phase = step & ((1u << L) - 1u);
+  if (awake && phase == 0u) { return vec2u(STEP, L); }
+  if (L > 0u && phase == 1u && (own & CHANGED_BIT) != 0u) { return vec2u(COPY, L); }
+  return vec2u(IDLE, L);
+}
+
 @compute @workgroup_size(16, 8)
 fn cs_main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
   let n = grid.n;
   let s = counterIn[0];
+  let gstep = counterIn[1];
   let sp1 = params[2u * s];
   let sp2 = params[2u * s + 1u];
-  if (all(wg == vec3u(0u)) && all(lid == vec3u(0u))) { counterOut[0] = s + 1u; }
-  let tile = vec2i(wg.xy) * vec2i(TX, TY);
+  let g = tileGrid(n);
+  let t = vec2i(wg.xy);
+  let tileId = t.y * g.x + t.x;
+  let tile = t * vec2i(TX, TY);
   let o0 = tile - vec2i(4);
   let o1 = tile - vec2i(2);
   let tid = i32(lid.y) * TX + i32(lid.x);
   let lx = i32(lid.x);
   let ly = i32(lid.y);
+  if (tid == 0) {
+    if (all(wg.xy == vec2u(0u))) { counterOut = array<u32, 2>(s + 1u, gstep + 1u); }
+    atomicStore(&CHANGED, 0u);
+    atomicStore(&FASTEST, 0u);
+    let d = decide(t, g, gstep);
+    ACTION = d.x;
+    LEVEL = d.y;
+  }
+  let action = workgroupUniformLoad(&ACTION);
+  let lv = workgroupUniformLoad(&LEVEL);
+  if (action != STEP) {
+    // nothing to solve: carry the flags over, and copy if due
+    if (tid == 0) {
+      let prev = tileIn[tileId];
+      tileOut[tileId] = vec2u((prev.x & CHANGED_BIT) | (lv << 1u), prev.y);
+    }
+    if (action == COPY) {
+      let c = tile + vec2i(lx, ly);
+      if (inDomain(c, n)) { dst[c.y * n.x + c.x] = src[c.y * n.x + c.x]; }
+    }
+    return;
+  }
+  let dt = grid.dt * f32(1u << lv);
 
   // 1. R0: U0 -> primitives (ghost cells mirrored / clamped) and wall flags
   for (var k = tid; k < N0; k += THREADS) {
@@ -282,7 +400,7 @@ fn cs_main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: 
     let Gn = S[B + NFX1 + (ry + 1) * W1 + rx];
     let Gs = S[B + NFX1 + ry * W1 + rx];
     let W = S[A + (ry + 2) * W0 + rx + 2];
-    u1[j] = update(c, U0, U0, W, Fe, Fw, Gn, Gs, 0.0, 1.0, sp1);
+    u1[j] = update(c, U0, U0, W, Fe, Fw, Gn, Gs, 0.0, 1.0, sp1, dt);
   }
   workgroupBarrier();
   for (var j = 0; j < 2; j++) {
@@ -317,14 +435,28 @@ fn cs_main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: 
   }
   workgroupBarrier();
 
-  // 6. stage 2 on this thread's tile cell
+  // 6. stage 2 on this thread's tile cell, and whether the tile moved
   let c = tile + vec2i(lx, ly);
-  if (!inDomain(c, n)) { return; }
-  let idx = c.y * n.x + c.x;
-  let Fe = S[A + ly * (TX + 1) + lx + 1];
-  let Fw = S[A + ly * (TX + 1) + lx];
-  let Gn = S[A + NFX2 + (ly + 1) * TX + lx];
-  let Gs = S[A + NFX2 + ly * TX + lx];
-  let W = S[B + own];
-  dst[idx] = update(c, src[idx], u1[0], W, Fe, Fw, Gn, Gs, 0.5, 0.5, sp2);
+  if (inDomain(c, n)) {
+    let idx = c.y * n.x + c.x;
+    let Fe = S[A + ly * (TX + 1) + lx + 1];
+    let Fw = S[A + ly * (TX + 1) + lx];
+    let Gn = S[A + NFX2 + (ly + 1) * TX + lx];
+    let Gs = S[A + NFX2 + ly * TX + lx];
+    let W = S[B + own];
+    let U0 = src[idx];
+    let U2 = update(c, U0, u1[0], W, Fe, Fw, Gn, Gs, 0.5, 0.5, sp2, dt);
+    dst[idx] = U2;
+    let d = abs(U2 - U0) / (abs(U0) + 1.0);
+    if (max(max(d.x, d.y), max(d.z, d.w)) > ACT_EPS) { atomicOr(&CHANGED, 1u); }
+    if (!isSolidCell(c, n, grid.h)) {
+      let P = toPrim(U2);
+      // positive floats order like their bit patterns
+      atomicMax(&FASTEST, bitcast<u32>(length(P.yz) + sqrt(GAM * P.w / P.x)));
+    }
+  }
+  workgroupBarrier();
+  if (tid == 0) {
+    tileOut[tileId] = vec2u(atomicLoad(&CHANGED) | (lv << 1u) | STEPPED_BIT, atomicLoad(&FASTEST));
+  }
 }

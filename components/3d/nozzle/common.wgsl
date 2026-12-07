@@ -95,6 +95,22 @@ export fn ghostCell(c: vec2i, n: vec2i) -> vec3i {
   return vec3i(q, m);
 }
 
+// The visitor's pointer, as a probe stuck into the flow (see step.wgsl).
+export struct Probe {
+  pos: vec2f,      // (x, r) in sim units
+  vel: vec2f,      // sim units per sim time
+  radius: f32,
+  strength: f32,   // 0 = no pointer, 1 = fully on
+}
+
+// The solver's tiles: one workgroup each.
+export const TX: i32 = 16;
+export const TY: i32 = 8;
+
+export fn tileGrid(n: vec2i) -> vec2i {
+  return (n + vec2i(TX - 1, TY - 1)) / vec2i(TX, TY);
+}
+
 export fn isSolidCell(c: vec2i, n: vec2i, h: f32) -> bool {
   if (c.y < 0 || c.x < 0 || c.x >= n.x || c.y >= n.y) { return false; }
   return solidAt((vec2f(c) + 0.5) * h);
