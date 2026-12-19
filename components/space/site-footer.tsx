@@ -26,7 +26,7 @@ export function SiteFooter() {
           <p className="mb-4 max-w-xs leading-relaxed text-[var(--muted-foreground)]">
             Mechatronics engineering and physics at UNSW. Spacecraft electronics, avionics, and robotics.
           </p>
-          <p className="label" style={{ fontSize: "var(--step-0)", letterSpacing: "0.16em" }}>Sydney, Australia</p>
+          <p className="label" style={{ fontSize: "var(--step-0)", letterSpacing: "0.16em" }}>San Francisco, USA</p>
         </div>
 
         <nav aria-label="Work">

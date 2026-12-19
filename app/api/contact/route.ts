@@ -65,7 +65,7 @@ function shell(title: string, body: string) {
     <table role="presentation" width="100%" style="max-width:560px;border:1px solid #1c2333;background:#0a0e18" cellspacing="0" cellpadding="0">
       <tr><td style="padding:28px 32px 8px;font-size:11px;letter-spacing:3px;text-transform:uppercase;color:#ff6b2c">${title}</td></tr>
       <tr><td style="padding:8px 32px 32px;font-size:15px;line-height:1.65;color:#c9d1e0">${body}</td></tr>
-      <tr><td style="padding:18px 32px;border-top:1px solid #1c2333;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#8b97ad">Dashiell Russell · Sydney, Australia</td></tr>
+      <tr><td style="padding:18px 32px;border-top:1px solid #1c2333;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#8b97ad">Dashiell Russell · San Francisco, USA</td></tr>
     </table>
   </td></tr></table></body></html>`
 }

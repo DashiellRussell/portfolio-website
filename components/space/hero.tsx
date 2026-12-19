@@ -109,7 +109,7 @@ export function Hero() {
           <Link href="#work" className="label transition-colors hover:text-[var(--accent)]">
             Selected work ↓
           </Link>
-          <span className="label" style={{ fontSize: "var(--step-0)", letterSpacing: "0.16em" }}>Sydney, Australia</span>
+          <span className="label" style={{ fontSize: "var(--step-0)", letterSpacing: "0.16em" }}>San Francisco, USA</span>
         </div>
       </motion.div>
     </ZoneSection>

@@ -55,7 +55,7 @@ export default async function OpengraphImage() {
             ))}
           </div>
           <div style={{ fontSize: 30, letterSpacing: 5, color: "#c3cbd9", textTransform: "uppercase" }}>
-            Sydney, Australia
+            San Francisco, USA
           </div>
         </div>
       </div>

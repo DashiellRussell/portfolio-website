@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { ArrowRight } from "lucide-react"
+import { ArrowRight, Check } from "lucide-react"
 import { ZoneSection } from "./zone-section"
 import { Reveal } from "./scroll"
 
@@ -21,6 +21,8 @@ export function ContactSection() {
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     setForm((f) => ({ ...f, [k]: e.target.value }))
     if (k === "name" || k === "email") setBad((b) => ({ ...b, [k]: false }))
+    // a new message starts: the button goes back from the tick to the arrow
+    setStatus((st) => (st === "sent" ? "idle" : st))
   }
 
   const submit = async (e: React.FormEvent) => {
@@ -72,7 +74,7 @@ export function ContactSection() {
             </div>
             <div>
               <dt className="label mb-2">Based in</dt>
-              <dd>Sydney, Australia</dd>
+              <dd>San Francisco, USA</dd>
             </div>
             <div>
               <dt className="label mb-2">Résumé</dt>
@@ -135,13 +137,31 @@ export function ContactSection() {
               <button
                 type="submit"
                 disabled={status === "sending"}
-                className="group inline-flex items-center gap-3 px-7 py-4 transition-opacity disabled:opacity-60"
+                aria-busy={status === "sending"}
+                className="group inline-flex min-w-[15rem] items-center justify-between gap-3 px-7 py-4 transition-[transform,box-shadow,opacity] duration-200 ease-out hover:-translate-y-0.5 hover:shadow-[0_8px_28px_-6px_var(--accent)] focus-visible:-translate-y-0.5 focus-visible:shadow-[0_8px_28px_-6px_var(--accent)] active:translate-y-0 active:shadow-none disabled:cursor-wait disabled:translate-y-0 disabled:opacity-80 disabled:shadow-none motion-reduce:transition-none motion-reduce:hover:translate-y-0"
                 style={{ background: "var(--foreground)", color: "var(--background)" }}
               >
                 <span className="label" style={{ color: "inherit" }}>
-                  {status === "sending" ? "Sending…" : "Send message"}
+                  {status === "sending" ? "Sending…" : status === "sent" ? "Sent" : "Send message"}
                 </span>
-                <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
+                {/* one slot, three icons crossfading: arrow, spinner while sending, tick once sent */}
+                <span className="relative h-4 w-4" aria-hidden="true">
+                  <ArrowRight
+                    className={`absolute inset-0 h-4 w-4 transition-all duration-200 group-hover:translate-x-1.5 motion-reduce:transition-none ${
+                      status === "idle" ? "scale-100 opacity-100" : "scale-50 opacity-0"
+                    }`}
+                  />
+                  <span
+                    className={`absolute inset-0 rounded-full border-2 border-current border-t-transparent transition-opacity duration-200 motion-reduce:animate-none ${
+                      status === "sending" ? "animate-spin opacity-100" : "opacity-0"
+                    }`}
+                  />
+                  <Check
+                    className={`absolute inset-0 h-4 w-4 transition-all duration-200 motion-reduce:transition-none ${
+                      status === "sent" ? "scale-100 opacity-100" : "scale-50 opacity-0"
+                    }`}
+                  />
+                </span>
               </button>
             </div>
           </form>
