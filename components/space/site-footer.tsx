@@ -5,7 +5,7 @@ const ELSEWHERE = [
   { label: "GitHub", href: "https://github.com/DashiellRussell" },
   { label: "LinkedIn", href: "https://www.linkedin.com/in/dashiell-russell-9973482a1" },
   { label: "Instagram", href: "https://www.instagram.com/dashiell_russell/" },
-  { label: "Email", href: "mailto:dashiell.russell@gmail.com" },
+  { label: "Contact", href: "/#contact" },
   { label: "Résumé", href: "/Dashiell Russell - Resume.pdf" },
 ]
 

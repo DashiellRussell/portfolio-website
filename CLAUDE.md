@@ -75,17 +75,13 @@ Configured in `tsconfig.json` and `components.json`:
 
 ### Email Contact Form
 
-The contact form in ContactSection submits to `/api/contact` which:
-- Uses nodemailer for SMTP email delivery
+The site shows no email address or phone number. The contact form (`components/space/contact-section.tsx`) submits to `/api/contact`, which:
+- Sends through Resend (`resend` package) as one batch: the enquiry to me (reply-to the visitor) and a confirmation to the visitor
 - Requires environment variables (not committed to repo):
-  - `SMTP_HOST`
-  - `SMTP_PORT` (default: 587)
-  - `SMTP_USER`
-  - `SMTP_PASS`
-  - `EMAIL_TO`
-  - `EMAIL_FROM` (optional, defaults to SMTP_USER)
-- Validates connection before sending
-- Returns JSON responses with error handling
+  - `RESEND_API_KEY`
+  - `EMAIL_TO` (where enquiries land)
+  - `EMAIL_FROM` (an address on a domain verified in Resend)
+- See `EMAIL_SETUP.md`
 
 ### Key Dependencies
 

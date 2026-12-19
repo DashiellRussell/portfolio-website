@@ -96,7 +96,7 @@ export function Hero() {
 
           <div className="flex flex-wrap items-center gap-4">
             <Cta href="#work">View the work</Cta>
-            <Cta href="mailto:dashiell.russell@gmail.com" external variant="outline">
+            <Cta href="#contact" variant="outline">
               Get in touch
             </Cta>
           </div>

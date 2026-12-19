@@ -1,15 +1,14 @@
 "use client"
 
 import { useState } from "react"
-import { ArrowRight, Check, Copy as CopyIcon } from "lucide-react"
+import { ArrowRight } from "lucide-react"
 import { ZoneSection } from "./zone-section"
 import { Reveal } from "./scroll"
 
-const EMAIL = "dashiell.russell@gmail.com"
-
 /**
- * Contact: a short form plus the direct channels. The form posts to
- * /api/contact, which emails me and sends the visitor a confirmation.
+ * Contact: a short form plus public profiles. No email address or phone
+ * number on the page: the form posts to /api/contact, which emails me
+ * through Resend and sends the visitor a confirmation.
  */
 export function ContactSection() {
   const empty = { name: "", email: "", org: "", subject: "", message: "", website: "" }
@@ -18,7 +17,6 @@ export function ContactSection() {
   const [bad, setBad] = useState({ name: false, email: false })
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<"idle" | "sending" | "sent">("idle")
-  const [copied, setCopied] = useState(false)
 
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     setForm((f) => ({ ...f, [k]: e.target.value }))
@@ -49,16 +47,6 @@ export function ContactSection() {
     }
   }
 
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(EMAIL)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
-    } catch {
-      // clipboard blocked; the address is visible to select by hand
-    }
-  }
-
   const field = "w-full border bg-transparent px-4 py-3 outline-none transition-colors focus:border-[var(--accent)]"
   const fieldStyle = { borderColor: "var(--border-strong)" }
   const badStyle = { borderColor: "#ff5a4a", boxShadow: "0 0 0 1px #ff5a4a inset" }
@@ -70,20 +58,10 @@ export function ContactSection() {
           <p className="label label-accent mb-5">Contact</p>
           <h2 className="headline mb-8 max-w-md">Let&apos;s talk.</h2>
           <p className="mb-10 max-w-md leading-relaxed text-[var(--muted-foreground)]">
-            Spacecraft electronics, avionics, robotics, embedded systems. Tell me what you are working on.
+            Spacecraft electronics, avionics, robotics, embedded systems. Tell me what you are working on and I&apos;ll get back to you by email.
           </p>
 
           <dl className="grid gap-6">
-            <div>
-              <dt className="label mb-2">Email</dt>
-              <dd className="flex flex-wrap items-center gap-3">
-                <a href={`mailto:${EMAIL}`} className="hover:text-[var(--accent)]">{EMAIL}</a>
-                <button type="button" onClick={copy} className="label inline-flex items-center gap-1.5 hover:text-[var(--accent)]">
-                  {copied ? <Check className="h-3.5 w-3.5" /> : <CopyIcon className="h-3.5 w-3.5" />}
-                  {copied ? "Copied" : "Copy"}
-                </button>
-              </dd>
-            </div>
             <div>
               <dt className="label mb-2">LinkedIn</dt>
               <dd>

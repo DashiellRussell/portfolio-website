@@ -1,13 +1,13 @@
-import nodemailer from "nodemailer"
+import { Resend } from "resend"
 import { NextResponse } from "next/server"
 
 /**
  * Contact form: sends the enquiry to me and a confirmation to the sender,
- * through the Gmail account configured by the SMTP_* env vars (an app
- * password, not the account password).
+ * through Resend. My address only lives in the server env, never on the page.
  *
- *   SMTP_HOST, SMTP_PORT (587 STARTTLS / 465 TLS), SMTP_USER, SMTP_PASS,
- *   EMAIL_TO (where enquiries land), EMAIL_FROM (optional, defaults to SMTP_USER)
+ *   RESEND_API_KEY  a sending-access key
+ *   EMAIL_TO        where enquiries land
+ *   EMAIL_FROM      an address on a domain verified in Resend, e.g. hello@example.com
  */
 
 export const runtime = "nodejs"
@@ -49,7 +49,7 @@ function sameOrigin(req: Request) {
   }
 }
 
-// one plain address, nothing nodemailer could read as a list or a display name
+// one plain address, nothing a mail header could read as a list or a display name
 const EMAIL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/
 // control characters (including CR/LF) never belong in a name or subject line
 const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f]+/g, " ").trim()
@@ -57,7 +57,6 @@ const looksLikeLink = (s: string) => /:\/\/|www\.|\.(com|net|org|io|ru|xyz|top|i
 
 const escape = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;")
-const unquote = (v?: string) => v?.replace(/^"(.*)"$/, "$1")
 
 /** Shared shell for both emails: dark, plain, matches the site. */
 function shell(title: string, body: string) {
@@ -106,28 +105,25 @@ export async function POST(req: Request) {
   const ip = req.headers.get("x-real-ip") ?? ((req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() || "unknown")
   if (limited(ip)) return NextResponse.json({ error: "Too many messages. Try again in a few minutes." }, { status: 429 })
 
-  const host = process.env.SMTP_HOST
-  const port = Number(process.env.SMTP_PORT || 587)
-  const user = process.env.SMTP_USER
-  const pass = unquote(process.env.SMTP_PASS)
+  const key = process.env.RESEND_API_KEY
   const to = process.env.EMAIL_TO
-  const from = process.env.EMAIL_FROM || user
-  if (!host || !user || !pass || !to || !from) {
-    console.error("contact: SMTP not configured", { host: !!host, user: !!user, pass: !!pass, to: !!to })
-    return NextResponse.json({ error: "Email isn't set up right now. Please email dashiell.russell@gmail.com." }, { status: 503 })
+  const from = process.env.EMAIL_FROM
+  if (!key || !to || !from) {
+    console.error("contact: Resend not configured", { key: !!key, to: !!to, from: !!from })
+    return NextResponse.json({ error: "The form isn't working right now. Please try again later or reach me on LinkedIn." }, { status: 503 })
   }
 
-  const transport = nodemailer.createTransport({ host, port, secure: port === 465, auth: { user, pass } })
   const who = org ? `${name}, ${org}` : name
   const safe = { name: escape(name), email: escape(email), org: escape(org), subject: escape(subject), message: escape(message).replace(/\n/g, "<br>") }
   const noMessage = '<span style="color:#8b97ad">(no message)</span>'
 
-  try {
+  // One batch: both emails go, or neither does.
+  const { error } = await new Resend(key).batch.send([
     // to me, replying goes straight to them
-    await transport.sendMail({
-      from: `"Portfolio contact" <${from}>`,
-      to,
-      replyTo: { name, address: email },
+    {
+      from: `Portfolio contact <${from}>`,
+      to: [to],
+      replyTo: `${name.replace(/[<>"]/g, "")} <${email}>`,
       subject: subject ? `${subject} · ${who}` : `New enquiry from ${who}`,
       text: `${subject ? subject + "\n\n" : ""}${message || "(no message)"}\n\n${who}\n${email}`,
       html: shell(
@@ -138,15 +134,14 @@ export async function POST(req: Request) {
          <p style="margin:0 0 24px">${safe.message || noMessage}</p>
          <a href="mailto:${safe.email}" style="display:inline-block;padding:12px 22px;background:#e8ecf5;color:#05070d;text-decoration:none;font-size:12px;letter-spacing:2px;text-transform:uppercase">Reply to ${safe.name}</a>`
       ),
-    })
-
+    },
     // Confirmation to them. It deliberately doesn't quote their message back:
     // the address is unverified, so echoing it would let anyone send any text
-    // to anyone from this Gmail account (and get the account flagged as spam).
-    await transport.sendMail({
-      from: `"Dashiell Russell" <${from}>`,
-      to: { name, address: email },
-      replyTo: to,
+    // to anyone from my domain (and get it flagged as spam). It is sent from
+    // EMAIL_FROM with no reply-to, so my own address never reaches strangers.
+    {
+      from: `Dashiell Russell <${from}>`,
+      to: [email],
       subject: "Thanks for getting in touch",
       text: `Hi ${name},\n\nThanks for reaching out. I've got your message and will get back to you soon.\n\nDashiell`,
       html: shell(
@@ -156,10 +151,12 @@ export async function POST(req: Request) {
          <p style="margin:0 0 4px">Dashiell</p>
          <p style="margin:0"><a href="https://www.linkedin.com/in/dashiell-russell-9973482a1" style="color:#35d6f0;text-decoration:none">LinkedIn</a> · <a href="https://github.com/DashiellRussell" style="color:#35d6f0;text-decoration:none">GitHub</a></p>`
       ),
-    })
-  } catch (err) {
-    console.error("contact: send failed", err)
-    return NextResponse.json({ error: "Couldn't send right now. Please email dashiell.russell@gmail.com." }, { status: 502 })
+    },
+  ])
+
+  if (error) {
+    console.error("contact: send failed", error)
+    return NextResponse.json({ error: "Couldn't send right now. Please try again in a few minutes." }, { status: 502 })
   }
 
   return NextResponse.json({ ok: true })
