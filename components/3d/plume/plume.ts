@@ -41,11 +41,13 @@ export type Plume = {
   pointer(p: { x: number; y: number } | null): void
   setPropellant(p: Propellant): void
   propellant(): Propellant
-  stats(): { scale: number; steps: number; size: [number, number]; frames: number; ready: boolean }
+  stats(): { scale: number; steps: number; size: [number, number]; frames: number; ready: boolean; lit: boolean }
   /** Draws one frame at a given time, for headless checks. */
   renderAt(seconds: number, frames?: number): void
   /** One 60 Hz frame on from the last, for headless clips. */
   stepAt(seconds: number): void
+  /** Lights the engine in `ms`, if it isn't running; null calls that off. */
+  lightIn(ms: number | null): void
   /** Finishes the layout and puts the engine out, so `stepAt` starts from ignition. */
   cold(): void
   dispose(): void
@@ -528,6 +530,7 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
   let dtAvg = 1 / 60
   let count = 0
   let dirty = true
+  let lightAt = Infinity // when the engine is due to light
 
   function tick(now: number) {
     raf = 0
@@ -565,6 +568,10 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
       layoutFlame()
       if (rough) dirty = true // the canvas itself drops to 1x next frame
     }
+    if (now >= lightAt) {
+      lightAt = Infinity
+      burn.light()
+    }
     draw(now / 1000, dtAvg)
     count++
     schedule()
@@ -591,7 +598,17 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
       active = on
       last = 0
       governor.reset()
+      if (!on) {
+        // gone: put it out and leave a cold engine, to light afresh next visit
+        lightAt = Infinity
+        burn.douse()
+        fade = 0
+        count = 0
+      }
       schedule()
+    },
+    lightIn(ms) {
+      lightAt = ms === null ? Infinity : performance.now() + ms
     },
     pointer(p) {
       probe.on = !!p
@@ -619,7 +636,7 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
       })
     },
     propellant: () => chosen,
-    stats: () => ({ scale: governor.scale(), steps: steps(), size: flame[0] ? [flame[0].w, flame[0].h] : [0, 0], frames: count, ready: !!engine && !drawing }),
+    stats: () => ({ scale: governor.scale(), steps: steps(), size: flame[0] ? [flame[0].w, flame[0].h] : [0, 0], frames: count, ready: !!engine && !drawing, lit: burn.now().burn >= 0 }),
     renderAt(seconds, frames = 4) {
       if (!layout()) return
       dirty = false
@@ -635,6 +652,8 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
       dirty = false
       drawEngine(STRIPS)
       fade = 1
+      burn.douse()
+      burn.light()
     },
     dispose() {
       if (disposed) return

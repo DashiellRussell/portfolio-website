@@ -27,8 +27,8 @@ type Sample = { t: number; throttle: number; flow: number; angle: number }
 export function createBurn(opts: { maxUp: number; maxDown: number }) {
   const calm = calmMotion()
   let t = 0
-  /** Seconds since ignition; negative while shut down before a relight. */
-  let burn = -0.35
+  /** Seconds since ignition; negative while shut down before a relight, -Infinity until told to light. */
+  let burn = -Infinity
   let onLight: (() => void) | null = null
   let throttle = 0, flow = 0, angle = 0, spin = 0
   let aim: number | null = null
@@ -88,6 +88,16 @@ export function createBurn(opts: { maxUp: number; maxDown: number }) {
       aim = a
       if (a !== null) aimAt = t
     },
+    /** Lights the engine, if it is out and waiting. */
+    light() {
+      if (burn === -Infinity) burn = -1e-6
+    },
+    /** Out at once, with no gas left in the air, until `light()`. */
+    douse() {
+      burn = -Infinity
+      throttle = flow = 0
+      past = []
+    },
     /** Shuts down and lights again; `then` runs in the dark between. */
     relight(then: () => void) {
       // already on the way down: just take the newer choice
@@ -96,6 +106,7 @@ export function createBurn(opts: { maxUp: number; maxDown: number }) {
     },
     /** Straight to a steady burn, for stills. */
     settle() {
+      this.light()
       for (let i = 0; i < 260; i++) step(1 / 60)
     },
     /**

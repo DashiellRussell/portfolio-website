@@ -4,6 +4,9 @@ import { useEffect, useRef, useState } from "react"
 
 import type { Plume } from "./plume"
 
+/** From arriving at the card to ignition, ms. */
+const LIGHT_AFTER = 1000
+
 /**
  * The rocket card's engine and flame (see `plume.ts`), filling its box.
  *
@@ -11,10 +14,10 @@ import type { Plume } from "./plume"
  * exit plane's distance from the left edge (from the top when `vertical`) and
  * the exit diameter, both in canvas widths.
  *
- * It lights when it first comes on screen. The engine swings to point at the
- * pointer, which is an obstacle where it meets the flow; a click on the card
- * shuts the engine down and relights it on the other propellant (methalox /
- * kerolox). Browsers without WebGL2 get a still of the same render.
+ * The engine sits cold until the card has mostly filled the screen, and lights
+ * a second later, on every visit. It swings to point at the pointer, which is
+ * an obstacle where it meets the flow; a click on the card shuts the engine
+ * down and relights it on the other propellant (methalox / kerolox). Browsers without WebGL2 get a still of the same render.
  */
 export function PlumeCard({
   style,
@@ -35,6 +38,7 @@ export function PlumeCard({
   const box = useRef<HTMLDivElement>(null)
   const plume = useRef<Plume | null>(null)
   const latest = useRef(active)
+  const arrived = useRef(false)
   const [failed, setFailed] = useState(false)
   // bumped when the browser takes the GPU context away, to start over with a new canvas
   const [attempt, setAttempt] = useState(0)
@@ -69,6 +73,7 @@ export function PlumeCard({
         if (cancelled) return p.dispose()
         plume.current = p
         p.setActive(latest.current)
+        if (arrived.current) p.lightIn(LIGHT_AFTER)
         ;(window as unknown as { __plume?: Plume }).__plume = p
       })
       .catch((err) => {
@@ -88,6 +93,28 @@ export function PlumeCard({
   useEffect(() => {
     latest.current = active
     plume.current?.setActive(active)
+  }, [active])
+
+  // `active` starts with the first sliver of the card; arriving means at least
+  // half of it is in view, or it takes up half the screen.
+  useEffect(() => {
+    const el = box.current
+    if (!el || !active) return
+    const io = new IntersectionObserver(
+      (entries) => {
+        const e = entries[entries.length - 1]
+        const here = e.intersectionRatio >= 0.5 || e.intersectionRect.height >= 0.5 * (e.rootBounds?.height ?? window.innerHeight)
+        if (here === arrived.current) return
+        arrived.current = here
+        plume.current?.lightIn(here ? LIGHT_AFTER : null)
+      },
+      { threshold: Array.from({ length: 21 }, (_, i) => i / 20) }
+    )
+    io.observe(el)
+    return () => {
+      io.disconnect()
+      arrived.current = false
+    }
   }, [active])
 
   // The canvas sits under the card's copy and never sees events itself, so
