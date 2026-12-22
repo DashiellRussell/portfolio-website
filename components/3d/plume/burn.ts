@@ -14,8 +14,8 @@ import { calmMotion } from "./flicker"
 export const HISTORY = 64
 /** Distance the table covers, exit diameters. */
 export const REACH = 16
-/** How fast changes travel, exit diameters a second: slow enough to see. */
-const SPEED = 24
+/** How fast changes travel, exit diameters a second: just slow enough to see them run down the jet, fast enough that the jet stays a straight, stiff column. */
+const SPEED = 60
 /** The gimbal's pivot, upstream of the exit plane. */
 export const PIVOT = 2.45
 
@@ -61,12 +61,12 @@ export function createBurn(opts: { maxUp: number; maxDown: number }) {
 
     // the gimbal: toward the pointer when there is one, else a slow test pattern
     const idle = ease((t - aimAt - 2.5) / 2)
-    const pattern = 0.034 * Math.sin(t * 0.71) + 0.022 * Math.sin(t * 1.63 + 0.8)
+    const pattern = 0.017 * Math.sin(t * 0.55) + 0.006 * Math.sin(t * 1.3 + 0.8)
     let to = pattern * ease((burn - 2.4) / 1.5) * (calm ? 0.3 : 1)
     if (aim !== null) to = aim * (1 - idle) + to * idle
     to = clamp(to, -opts.maxDown, opts.maxUp)
     // an actuator: critically damped, a limited slew
-    spin += ((to - angle) * 60 - spin * 15.5) * dt
+    spin += ((to - angle) * 36 - spin * 12) * dt
     angle += spin * dt
     const buzz = calm ? 0 : flow * (0.0011 * Math.sin(t * 87) + 0.0008 * Math.sin(t * 131 + 1))
 

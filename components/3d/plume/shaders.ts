@@ -122,7 +122,7 @@ void main() {
   float py = p.y - h.z;
 
   // the plume's widest reach here
-  float R = 0.6 + 0.075 * max(p.x, 0.0);
+  float R = 0.6 + 0.105 * max(p.x, 0.0);
   float zz = R * R - py * py;
   if (zz <= 0.0) return;
   float z1 = sqrt(zz), z0 = -z1;
@@ -170,9 +170,15 @@ void main() {
       // Eddies grow downstream, so the fine ones hand over to the large: the
       // far plume billows as one body instead of shredding.
       float far = smoothstep(2.0, 11.0, x);
-      float d = 0.03 + 0.055 * min(x, 12.0);
-      float rr = r + d * (1.5 * a.r + mix(0.9, 0.55, far) * b.r + mix(0.6, 0.15, far) * g + 0.3 * v) * smoothstep(0.0, 0.15, r);
+      // a supersonic jet's edge is thin and hard at the nozzle and frays slowly
+      float d = 0.012 + 0.034 * min(x, 12.0);
+      float rr = r + d * (0.9 * a.r + 1.0 * b.r + mix(0.9, 0.4, far) * g + 0.3 * v) * smoothstep(0.0, 0.15, r);
       float xx = x + (0.35 * a.g + 0.1 * b.b) * min(x * 0.25, 1.0);
+      // The bake's jet burns out inside the frame; a full-size engine's runs far
+      // past it. So the column spreads at a steady angle and ages ever slower
+      // downstream, instead of tapering to a point.
+      rr /= 1.0 + 0.052 * x;
+      xx = xx < 4.0 ? xx : 4.0 + 6.0 * (1.0 - exp(-(xx - 4.0) / 6.0));
       xx += stretch * xx * exp(-xx / 7.0);
       vec3 f = texture(uField, vec3(xx / FIELD.x, abs(rr) * slim / FIELD.y, sw)).rgb;
       float P = f.x, T = f.y, Z = f.z * gas;

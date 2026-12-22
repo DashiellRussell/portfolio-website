@@ -403,7 +403,7 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
   const calm = calmMotion()
   const DEG = Math.PI / 180
   // the heading sits just under a sideways jet, so it swings further up than down
-  const burn = createBurn(opts.vertical ? { maxUp: 4.5 * DEG, maxDown: 4.5 * DEG } : { maxUp: 5.5 * DEG, maxDown: 2.4 * DEG })
+  const burn = createBurn(opts.vertical ? { maxUp: 3 * DEG, maxDown: 3 * DEG } : { maxUp: 3.5 * DEG, maxDown: 1.5 * DEG })
   let sway = 0
   let frame = 0
   let fade = 0
@@ -443,7 +443,7 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
     gl.uniform1f(pFlame.u("uStreak"), look.streak[0])
     gl.uniform1i(pFlame.u("uHistory"), 2)
     gl.uniform1fv(pFlame.u("uStretch"), field.stretch)
-    gl.uniform2f(pFlame.u("uSway"), sway, calm ? 0.004 : 0.012)
+    gl.uniform2f(pFlame.u("uSway"), sway, calm ? 0.001 : 0.0025)
     gl.uniform1f(pFlame.u("uSteps"), steps())
     gl.uniform1f(pFlame.u("uFrame"), frame)
     gl.uniform3fv(pFlame.u("uSoot"), look.soot)
