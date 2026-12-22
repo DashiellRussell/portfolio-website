@@ -5,7 +5,7 @@ import { Canvas, useFrame, useThree, type ThreeElements } from "@react-three/fib
 import * as THREE from "three"
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js"
 import { PlumeCard } from "./plume/plume-card"
-import { calmMotion, plumeFlicker, plumeShake } from "./plume/flicker"
+import { calmMotion, plumeFlicker, plumeLevel, plumeShake } from "./plume/flicker"
 import { useOnScreenActive } from "@/components/space/on-screen"
 import { useIsMobile } from "@/components/space/use-mobile"
 import { Prewarm, fastShaders } from "./prewarm"
@@ -385,7 +385,7 @@ function PlumeLights({ ox, oy, s }: { ox: number; oy: number; s: number }) {
   const { size } = useThree()
   const lights = useRef<(THREE.PointLight | null)[]>([])
   useFrame(() => {
-    const f = plumeFlicker(performance.now() / 1000)
+    const f = plumeFlicker(performance.now() / 1000) * plumeLevel.value
     lights.current.forEach((l) => l && (l.intensity = 0.95 * f))
   })
   return [0.35, 1.0, 1.7].map((d, i) => (
@@ -442,7 +442,7 @@ function usePadMaterial(map: THREE.Texture, alphaMap: THREE.Texture, jet: { x0: 
   mat.map = map
   mat.alphaMap = alphaMap
   uniforms.uJet.value.set(jet.x0, jet.x1, jet.y, jet.reach)
-  useFrame(() => { uniforms.uFlick.value = plumeFlicker(performance.now() / 1000) })
+  useFrame(() => { uniforms.uFlick.value = plumeFlicker(performance.now() / 1000) * plumeLevel.value })
   return mat
 }
 

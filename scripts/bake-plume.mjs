@@ -1,7 +1,12 @@
 // Solves the rocket card's exhaust jet once, offline, and writes the result as
 // the small field texture the card ray-marches (components/3d/plume/).
 //
-//   node scripts/bake-plume.mjs [--quick] [--mach 2.6 --p 0.7 --angle 5 --t 6.5]
+//   node scripts/bake-plume.mjs [--quick] [--mach 2.6 --angle 5 --t 6.5 --mix 0.008]
+//
+// It solves the jet at a range of throttle settings (`STATES`: the exit
+// pressure rises with the chamber's, from badly overexpanded to slightly
+// underexpanded), so the card can slide between them: that is what makes the
+// shock diamonds form at ignition and shift with thrust.
 //
 // Not part of the build: run it only to change the jet, and commit the output
 // (public/sims/plume.bin).
@@ -17,24 +22,28 @@
 import { writeFileSync } from "node:fs"
 import { gzipSync } from "node:zlib"
 import { fileURLToPath } from "node:url"
+import { availableParallelism } from "node:os"
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads"
 
-const args = process.argv.slice(2)
+const args = isMainThread ? process.argv.slice(2) : workerData.args
 const opt = (k, d) => (args.includes(`--${k}`) ? Number(args[args.indexOf(`--${k}`) + 1]) : d)
 const outArg = args.includes("--out") ? args[args.indexOf("--out") + 1] : null
 const quick = args.includes("--quick")
 
 const G = 1.22 // hot combustion products
-const EXIT = { mach: opt("mach", 2.6), p: opt("p", 0.62), t: opt("t", 6.5), angle: (opt("angle", 5) * Math.PI) / 180 }
+const EXIT = { mach: opt("mach", 2.6), p: isMainThread ? 1 : workerData.p, t: opt("t", 6.5), angle: (opt("angle", 5) * Math.PI) / 180 }
 const MIX = opt("mix", 0.008) // eddy viscosity / (jet speed x shear layer width)
 /** Eddy viscosity of a jet's shear layer: it grows with the layer, downstream. */
 const nuT = (x) => MIX * EXIT.mach * Math.sqrt(G * EXIT.t) * (0.03 + 0.07 * x)
 const LX = 15
-const COFLOW = 0.15
+const COFLOW = 0.6 // some wind along the jet keeps the still air from rolling up
 
 // what the card gets
-const OUT_W = 512
-const OUT_H = 96
-const OUT_R = 1.92
+const OUT_W = 384
+const OUT_H = 64
+const OUT_R = 1.6
+/** Exit pressure over ambient at each throttle setting, evenly spaced in the texture. */
+const STATES = [0.22, 0.28, 0.35, 0.43, 0.52, 0.62, 0.73, 0.85, 0.98, 1.12, 1.27, 1.43]
 
 const RHO = 0, U = 1, V = 2, P = 3, Z = 4, NV = 5
 
@@ -252,58 +261,117 @@ function advance(g, w, iters, label) {
       toPrim(o)
     }
     if (it >= iters - nAvg) for (let k = 0; k < avg.length; k++) avg[k] += w[k] / nAvg
-    if (it % 500 === 0) console.log(`${label} ${it}/${iters} residual ${(res / n).toExponential(2)} ${((Date.now() - t0) / 1000).toFixed(0)}s`)
+    if (it % 1000 === 0) console.log(`${label} ${it}/${iters} residual ${(res / n).toExponential(2)} ${((Date.now() - t0) / 1000).toFixed(0)}s`)
   }
   return avg
 }
 
-const coarse = grid(18)
-let w = advance(coarse, init(coarse), quick ? 2500 : 5000, "coarse")
-let g = coarse
-if (!quick) {
-  const fine = grid(36)
-  w = advance(fine, init(fine, { g: coarse, w }), 4000, "fine")
-  g = fine
-}
+if (!isMainThread) {
+  const label = `p ${EXIT.p}`
+  const coarse = grid(18)
+  let g = coarse
+  let w = advance(coarse, init(coarse), quick ? 2200 : 5000, `${label} coarse`)
+  if (!quick) {
+    g = grid(32)
+    w = advance(g, init(g, { g: coarse, w }), 3500, `${label} fine`)
+  }
+  parentPort.postMessage({ g, w })
+} else await main()
 
 /* ---------------------------------------------------------------- output */
 
-const half = (() => {
-  const f = new Float32Array(1), u = new Uint32Array(f.buffer)
-  return (x) => {
-    f[0] = x
-    const b = u[0], s = (b >>> 16) & 0x8000, e = ((b >>> 23) & 255) - 112, m = (b >>> 13) & 0x3ff
-    return e <= 0 ? s : s | (e << 10) | m
-  }
-})()
-const sample = (x, r, f) => {
-  const fi = Math.min(g.nx - 1.001, Math.max(0, x / g.dx - 0.5))
-  let j = 0
-  while (j < g.nr - 2 && g.rc[j + 1] < r) j++
-  const fr = Math.min(1, Math.max(0, (r - g.rc[j]) / (g.rc[j + 1] - g.rc[j])))
-  const i = Math.floor(fi), fx = fi - i
-  const at = (jj, ii) => f((jj * g.nx + ii) * NV)
-  return (at(j, i) * (1 - fx) + at(j, i + 1) * fx) * (1 - fr) + (at(j + 1, i) * (1 - fx) + at(j + 1, i + 1) * fx) * fr
-}
-// pressure, temperature, exhaust fraction, one plane each. Each row is stored
-// as differences and the two bytes of each value apart, which gzips to a third.
-const channels = [(o) => w[o + P], (o) => w[o + P] / w[o], (o) => w[o + Z]]
-const N = OUT_W * OUT_H
-const bytes = new Uint8Array(N * 3 * 2)
-channels.forEach((f, c) => {
-  for (let j = 0; j < OUT_H; j++) {
-    let prev = 0
-    for (let i = 0; i < OUT_W; i++) {
-      const h = half(sample(((i + 0.5) / OUT_W) * LX, ((j + 0.5) / OUT_H) * OUT_R, f))
-      const d = (h - prev) & 0xffff
-      prev = h
-      const k = c * N + j * OUT_W + i
-      bytes[k] = d & 255
-      bytes[N * 3 + k] = d >> 8
+async function main() {
+  const solved = new Array(STATES.length)
+  let next = 0
+  const lane = async () => {
+    while (next < STATES.length) {
+      const i = next++
+      solved[i] = await new Promise((ok, bad) => {
+        const worker = new Worker(new URL(import.meta.url), { workerData: { args, p: STATES[i] } })
+        worker.once("message", ok)
+        worker.once("error", bad)
+      })
     }
   }
-})
-const out = outArg ?? fileURLToPath(new URL("../public/sims/plume.bin", import.meta.url))
-const gz = gzipSync(bytes, { level: 9 })
-writeFileSync(out, gz)
-console.log(`${out}: ${(gz.length / 1024).toFixed(0)} KB (${OUT_W}x${OUT_H}, x 0..${LX}, r 0..${OUT_R})`)
+  await Promise.all(Array.from({ length: Math.min(availableParallelism(), STATES.length) }, lane))
+
+  const sampler = ({ g, w }) => (x, r, f) => {
+    const fi = Math.min(g.nx - 1.001, Math.max(0, x / g.dx - 0.5))
+    let j = 0
+    while (j < g.nr - 2 && g.rc[j + 1] < r) j++
+    const fr = Math.min(1, Math.max(0, (r - g.rc[j]) / (g.rc[j + 1] - g.rc[j])))
+    const i = Math.floor(fi), fx = fi - i
+    const at = (jj, ii) => f(w, (jj * g.nx + ii) * NV)
+    return (at(j, i) * (1 - fx) + at(j, i + 1) * fx) * (1 - fr) + (at(j + 1, i) * (1 - fx) + at(j + 1, i + 1) * fx) * fr
+  }
+  const pressure = (w, o) => w[o + P]
+
+  // How long each state's shock cells are: where its first pressure peak on
+  // the axis sits. States are stored stretched so those line up (`warp`);
+  // blending two of them then moves the diamonds instead of cross-fading them.
+  const firstPeak = solved.map((s) => {
+    const at = sampler(s)
+    // down the expansion to its lowest point, then up to the peak behind the shock
+    let x = 0.1
+    while (x < 5 && at(x + 0.05, 0.02, pressure) <= at(x, 0.02, pressure) + 1e-4) x += 0.01
+    let best = 0, x1 = x
+    for (; x < 5; x += 0.01) {
+      const p = at(x, 0.02, pressure)
+      if (p > best) { best = p; x1 = x } else if (p < best * 0.85) break
+    }
+    return x1
+  })
+  const ref = firstPeak[5]
+  const stretch = firstPeak.map((x) => x / ref)
+  console.log("first diamond at", firstPeak.map((x) => x.toFixed(2)).join(" "))
+
+  const half = (() => {
+    const f = new Float32Array(1), u = new Uint32Array(f.buffer)
+    return (x) => {
+      f[0] = x
+      const b = u[0], s = (b >>> 16) & 0x8000, e = ((b >>> 23) & 255) - 112, m = (b >>> 13) & 0x3ff
+      // 9 bits of mantissa are plenty, and pack smaller
+      return e <= 0 ? s : s | (e << 10) | (m & 0x3fe)
+    }
+  })()
+  // Pressure, temperature, exhaust fraction, one volume each (x, r, state).
+  // Rows are stored as differences and the two bytes of each value apart, which
+  // gzips to a fraction. The states' (pressure, stretch) come first, as float32.
+  const channels = [pressure, (w, o) => w[o + P] / w[o], (w, o) => w[o + Z]]
+  const S = STATES.length
+  const N = OUT_W * OUT_H * S
+  const head = new Uint8Array(new Float32Array(STATES.flatMap((p, i) => [p, stretch[i]])).buffer)
+  const bytes = new Uint8Array(head.length + N * 6)
+  bytes.set(head)
+  solved.forEach((state, si) => {
+    const at = sampler(state)
+    // x at each stored column: invert xi = x + (1 / stretch - 1) x exp(-x / 7), as the shader warps it
+    const xs = Array.from({ length: OUT_W }, (_, i) => {
+      const xi = ((i + 0.5) / OUT_W) * LX
+      let lo = 0, hi = 2 * LX
+      for (let k = 0; k < 50; k++) {
+        const x = (lo + hi) / 2
+        if (x + (1 / stretch[si] - 1) * x * Math.exp(-x / 7) < xi) lo = x
+        else hi = x
+      }
+      return lo
+    })
+    channels.forEach((f, c) => {
+      for (let j = 0; j < OUT_H; j++) {
+        let prev = 0
+        for (let i = 0; i < OUT_W; i++) {
+          const h = half(at(xs[i], ((j + 0.5) / OUT_H) * OUT_R, f))
+          const d = (h - prev) & 0xffff
+          prev = h
+          const k = c * N + (si * OUT_H + j) * OUT_W + i
+          bytes[head.length + k] = d & 255
+          bytes[head.length + N * 3 + k] = d >> 8
+        }
+      }
+    })
+  })
+  const out = outArg ?? fileURLToPath(new URL("../public/sims/plume.bin", import.meta.url))
+  const gz = gzipSync(bytes, { level: 9 })
+  writeFileSync(out, gz)
+  console.log(`${out}: ${(gz.length / 1024).toFixed(0)} KB (${OUT_W}x${OUT_H}x${S}, x 0..${LX}, r 0..${OUT_R})`)
+}

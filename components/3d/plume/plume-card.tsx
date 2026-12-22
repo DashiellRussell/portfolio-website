@@ -11,9 +11,10 @@ import type { Plume } from "./plume"
  * exit plane's distance from the left edge (from the top when `vertical`) and
  * the exit diameter, both in canvas widths.
  *
- * Moving the pointer through the flame holds an obstacle in the flow; a click
- * on the card switches between methalox and kerolox. Browsers without WebGL2
- * get a still of the same render.
+ * It lights when it first comes on screen. The engine swings to point at the
+ * pointer, which is an obstacle where it meets the flow; a click on the card
+ * shuts the engine down and relights it on the other propellant (methalox /
+ * kerolox). Browsers without WebGL2 get a still of the same render.
  */
 export function PlumeCard({
   style,

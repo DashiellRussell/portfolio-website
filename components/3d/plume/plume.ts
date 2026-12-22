@@ -1,5 +1,6 @@
 import { DOWN, ENGINE, FINAL, FLAME, NOISE, SHUTTER, UP, VERT } from "./shaders"
-import { calmMotion, plumeFlicker, plumeShake } from "./flicker"
+import { calmMotion, plumeFlicker, plumeLevel, plumeShake } from "./flicker"
+import { HISTORY, PIVOT, REACH, createBurn } from "./burn"
 import { createGovernor } from "./governor"
 import { qualityState, subscribeQuality } from "../quality/store"
 
@@ -8,10 +9,11 @@ import { qualityState, subscribeQuality } from "../quality/store"
  * every current browser.
  *
  * The flow was solved offline (`scripts/bake-plume.mjs`): a round supersonic
- * jet with its shock diamonds, shipped as a 512 x 96 texture of pressure,
- * temperature and exhaust fraction. Nothing is simulated on the visitor's GPU;
- * each frame only looks at that jet through turbulence, so a frame's cost is
- * small and always the same.
+ * jet with its shock diamonds at twelve throttle settings, shipped as a small
+ * 3D texture of pressure, temperature and exhaust fraction. Nothing is
+ * simulated on the visitor's GPU; `burn.ts` runs the engine (ignition,
+ * throttle, gimbal) and each frame looks up the jet that engine would be
+ * making, through turbulence, so a frame's cost is small and always the same.
  *
  *   once        noise (a 64^3 tiling texture), the engine (sphere traced)
  *   each frame  flame (ray march, below canvas resolution) -> shutter blend
@@ -44,6 +46,8 @@ export type Plume = {
   renderAt(seconds: number, frames?: number): void
   /** One 60 Hz frame on from the last, for headless clips. */
   stepAt(seconds: number): void
+  /** Finishes the layout and puts the engine out, so `stepAt` starts from ignition. */
+  cold(): void
   dispose(): void
 }
 
@@ -53,13 +57,13 @@ const LOOKS: Record<Propellant, Look> = {
   // little soot: a see-through violet-blue sheath, diamonds glowing peach to white
   methalox: {
     soot: [4.2, 1.25, 0.26],
-    band: [0.25, 0.13, 0.36],
+    band: [0.22, 0.1, 0.27],
     core: [0.05, 0.04, 0.13],
-    fuel: [480, 0.05, 1.3, 1.45],
+    fuel: [560, 0.05, 1.2, 1.35],
     light: [2.2, 1.0, 0.55],
     throat: [2.6, 1.12, 0.5],
-    exposure: [0.86],
-    streak: [5.0],
+    exposure: [0.8],
+    streak: [3.8],
   },
   // incandescent soot: opaque, yellow-white, orange where it thins and cools
   kerolox: {
@@ -70,13 +74,13 @@ const LOOKS: Record<Propellant, Look> = {
     light: [3.2, 1.3, 0.36],
     throat: [4.6, 1.9, 0.45],
     exposure: [0.62],
-    streak: [4.2],
+    streak: [3.2],
   },
 }
-const LOOK_KEYS = Object.keys(LOOKS.methalox) as (keyof Look)[]
 
-const FIELD_W = 512
-const FIELD_H = 96
+const FIELD_W = 384
+const FIELD_H = 64
+const FIELD_S = 12
 const NOISE_N = 64
 const BLOOM_LEVELS = 6
 /** Camera distance from the jet, in exit diameters. */
@@ -92,29 +96,32 @@ const CAM = 20
 const SPEED = [11, 18, 22, 52]
 const STRETCH = [0.1, 0.24, 0.5, 0.045]
 
-let fieldData: Promise<Uint16Array> | null = null
+type Field = { texels: Uint16Array; stretch: Float32Array }
+let fieldData: Promise<Field> | null = null
 /** The baked jet, fetched once per page. The layout is the bake script's: gzipped, byte planes, row deltas. */
-function loadField(): Promise<Uint16Array> {
+function loadField(): Promise<Field> {
   fieldData ??= fetch("/sims/plume.bin")
     .then((r) => {
       if (!r.ok || !r.body) throw new Error(`plume field: HTTP ${r.status}`)
       return new Response(r.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer()
     })
     .then((buf) => {
-      const b = new Uint8Array(buf)
-      const n = FIELD_W * FIELD_H
-      if (b.length !== n * 6) throw new Error("plume field: unexpected size")
-      const out = new Uint16Array(n * 4)
+      const n = FIELD_W * FIELD_H * FIELD_S
+      const head = FIELD_S * 8
+      if (buf.byteLength !== head + n * 6) throw new Error("plume field: unexpected size")
+      const stretch = new Float32Array(buf, 0, FIELD_S * 2).filter((_, i) => i % 2 === 1)
+      const b = new Uint8Array(buf, head)
+      const texels = new Uint16Array(n * 4)
       for (let c = 0; c < 3; c++)
-        for (let j = 0; j < FIELD_H; j++) {
+        for (let j = 0; j < FIELD_H * FIELD_S; j++) {
           let v = 0
           for (let i = 0; i < FIELD_W; i++) {
             const k = c * n + j * FIELD_W + i
             v = (v + (b[k] | (b[n * 3 + k] << 8))) & 0xffff
-            out[(j * FIELD_W + i) * 4 + c] = v
+            texels[(j * FIELD_W + i) * 4 + c] = v
           }
         }
-      return out
+      return { texels, stretch }
     })
     .catch((e) => {
       fieldData = null
@@ -149,7 +156,7 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
   const vert = gl.createShader(gl.VERTEX_SHADER)!
   gl.shaderSource(vert, VERT)
   gl.compileShader(vert)
-  const programs = [NOISE, ENGINE, FLAME.replace("@STRETCH@", STRETCH.map((v) => v.toFixed(4)).join(", ")), SHUTTER, DOWN, UP, FINAL].map((src) => {
+  const programs = [NOISE, ENGINE, FLAME.replace("@STRETCH@", STRETCH.map((v) => v.toFixed(4)).join(", ")).replace("@REACH@", REACH.toFixed(2)), SHUTTER, DOWN, UP, FINAL.replace("@PIVOT@", PIVOT.toFixed(3))].map((src) => {
     const f = gl.createShader(gl.FRAGMENT_SHADER)!
     gl.shaderSource(f, src)
     gl.compileShader(f)
@@ -216,10 +223,18 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
   }
 
   const fieldTex = gl.createTexture()!
-  gl.bindTexture(gl.TEXTURE_2D, fieldTex)
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, FIELD_W, FIELD_H)
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, FIELD_W, FIELD_H, gl.RGBA, gl.HALF_FLOAT, field)
+  gl.bindTexture(gl.TEXTURE_3D, fieldTex)
+  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA16F, FIELD_W, FIELD_H, FIELD_S)
+  gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, FIELD_W, FIELD_H, FIELD_S, gl.RGBA, gl.HALF_FLOAT, field.texels)
+  clampTex(gl.TEXTURE_3D, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE)
+
+  // the engine's recent past, by distance downstream (`burn.ts`)
+  const history = gl.createTexture()!
+  gl.bindTexture(gl.TEXTURE_2D, history)
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, HISTORY, 1)
   clampTex(gl.TEXTURE_2D, gl.LINEAR)
+  const past = new Float32Array(HISTORY * 4)
 
   const noiseTex = gl.createTexture()!
   gl.bindTexture(gl.TEXTURE_3D, noiseTex)
@@ -259,10 +274,12 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
   let camX = 0
   let flame: Tex[] = []
   let bloom: Tex[] = []
-  type Engine = { base: Tex; plume: Tex; fb: WebGLFramebuffer; rect: number[]; view: number[]; strip: number }
+  type Part = { base: Tex; plume: Tex; fb: WebGLFramebuffer; rect: number[]; view: number[]; fixed: boolean }
+  /** The engine, and the stand it hangs from where that is in frame. */
+  type Engine = { parts: Part[]; strip: number }
   let engine: Engine | null = null // on screen
   let drawing: Engine | null = null // being drawn for a new layout, swapped in once whole
-  let history = 0 // which of flame[1..2] holds the last blended frame
+  let shown = 0 // which of flame[1..2] holds the last blended frame
   let fresh = true
 
   const steps = () => (qualityState().effective === "low" || opts.vertical ? 18 : 24)
@@ -291,53 +308,58 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
     fresh = true
   }
   function dropEngine(e: Engine | null) {
-    if (!e) return
-    drop(e.base)
-    drop(e.plume)
-    gl.deleteFramebuffer(e.fb)
+    e?.parts.forEach((p) => {
+      drop(p.base)
+      drop(p.plume)
+      gl.deleteFramebuffer(p.fb)
+    })
   }
   function layoutEngine() {
     dropEngine(drawing)
-    // the engine's box on screen, in world units along the screen axes, clipped to the canvas
-    const box = opts.vertical ? [-1.15, 1.15, -0.12, 4.7] : [-4.7, 0.12, -1.15, 1.15]
-    const x0 = Math.max(box[0], view[2]), x1 = Math.min(box[1], view[2] + view[0])
-    const y0 = Math.max(box[2], view[3]), y1 = Math.min(box[3], view[3] + view[1])
-    const max = Math.min(2048, gl.getParameter(gl.MAX_TEXTURE_SIZE))
-    const w = Math.min(max, Math.max(2, Math.ceil(((x1 - x0) / view[0]) * W) * 2))
-    const h = Math.min(max, Math.max(2, Math.ceil(((y1 - y0) / view[1]) * H) * 2))
-    const base = target(w, h), plume = target(w, h)
-    for (const t of [base, plume]) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb)
-      gl.clearColor(0, 0, 0, 0)
-      gl.clear(gl.COLOR_BUFFER_BIT)
+    const parts: Part[] = []
+    for (const fixed of [false, true]) {
+      // the part's box in world units along the jet and across it, then along the screen axes
+      const [u0, u1, r] = fixed ? [-4.8, -2.66, 1.1] : [-3.05, 0.06, 1.1]
+      const box = opts.vertical ? [-r, r, -u1, -u0] : [u0, u1, -r, r]
+      // clipped to the canvas, with a margin for the gimbal and the shake
+      const x0 = Math.max(box[0], view[2] - 0.2), x1 = Math.min(box[1], view[2] + view[0] + 0.2)
+      const y0 = Math.max(box[2], view[3] - 0.2), y1 = Math.min(box[3], view[3] + view[1] + 0.2)
+      if (x1 - x0 < 0.02 || y1 - y0 < 0.02) continue
+      const max = Math.min(2048, gl.getParameter(gl.MAX_TEXTURE_SIZE))
+      const w = Math.min(max, Math.max(2, Math.ceil(((x1 - x0) / view[0]) * W) * 2))
+      const h = Math.min(max, Math.max(2, Math.ceil(((y1 - y0) / view[1]) * H) * 2))
+      const base = target(w, h), plume = target(w, h)
+      for (const t of [base, plume]) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb)
+        gl.clearColor(0, 0, 0, 0)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+      }
+      const fb = gl.createFramebuffer()!
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, base.tex, 0)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, plume.tex, 0)
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
+      parts.push({ base, plume, fb, fixed, rect: [x0, y0, 1 / (x1 - x0), 1 / (y1 - y0)], view: [x1 - x0, y1 - y0, x0, y0] })
     }
-    const fb = gl.createFramebuffer()!
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, base.tex, 0)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, plume.tex, 0)
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1])
-    drawing = {
-      base, plume, fb, strip: 0,
-      rect: [(x0 - view[2]) / view[0], (y0 - view[3]) / view[1], view[0] / (x1 - x0), view[1] / (y1 - y0)],
-      view: [x1 - x0, y1 - y0, x0, y0],
-    }
+    drawing = { parts, strip: 0 }
   }
   /** The engine in strips, one a frame, so drawing it never holds a frame up. */
   const STRIPS = 16
   function drawEngine(n: number) {
     if (!drawing) return
-    const { base, fb } = drawing
-    use(pEngine, fb, base.w, base.h, drawing.view)
-    bind(0, noiseTex, gl.TEXTURE_3D)
-    gl.uniform1i(pEngine.u("uNoise"), 0)
-    gl.uniform3f(pEngine.u("uCam"), camX, CAM, 0)
     gl.enable(gl.SCISSOR_TEST)
-    for (; n > 0 && drawing.strip < STRIPS; n--, drawing.strip++) {
-      const a = Math.floor((drawing.strip * base.w) / STRIPS), b = Math.floor(((drawing.strip + 1) * base.w) / STRIPS)
+    for (const { base, fb, view, fixed } of drawing.parts) {
+      use(pEngine, fb, base.w, base.h, view)
+      bind(0, noiseTex, gl.TEXTURE_3D)
+      gl.uniform1i(pEngine.u("uNoise"), 0)
+      gl.uniform3f(pEngine.u("uCam"), camX, CAM, 0)
+      gl.uniform1f(pEngine.u("uFixed"), fixed ? 1 : 0)
+      const a = Math.floor((drawing.strip * base.w) / STRIPS), b = Math.floor((Math.min(STRIPS, drawing.strip + n) * base.w) / STRIPS)
       gl.scissor(a, 0, b - a, base.h)
       tri()
     }
     gl.disable(gl.SCISSOR_TEST)
+    drawing.strip += n
     if (drawing.strip >= STRIPS) {
       dropEngine(engine)
       engine = drawing
@@ -375,16 +397,19 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
   /* ------------------------------------------------------------ frame */
 
   let which: Propellant = opts.propellant ?? "methalox"
+  let chosen = which
   const look = structuredClone(LOOKS[which])
   const phase = [0, 0, 0, 0]
   const calm = calmMotion()
+  const DEG = Math.PI / 180
+  // the heading sits just under a sideways jet, so it swings further up than down
+  const burn = createBurn(opts.vertical ? { maxUp: 4.5 * DEG, maxDown: 4.5 * DEG } : { maxUp: 5.5 * DEG, maxDown: 2.4 * DEG })
+  let sway = 0
   let frame = 0
   let fade = 0
   const probe = { x: 0, y: 0, tx: 0, ty: 0, s: 0, on: false }
 
   function draw(t: number, dt: number) {
-    const ease = 1 - Math.exp(-dt * 5)
-    for (const k of LOOK_KEYS) for (let i = 0; i < look[k].length; i++) look[k][i] += (LOOKS[which][k][i] - look[k][i]) * ease
     const follow = 1 - Math.exp(-dt * 14)
     probe.x += (probe.tx - probe.x) * follow
     probe.y += (probe.ty - probe.y) * follow
@@ -392,20 +417,33 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
     fade = Math.min(1, fade + dt / 0.5)
     for (let i = 0; i < 4; i++) phase[i] = (phase[i] + dt * SPEED[i] * STRETCH[i] * (calm ? 0.25 : 1)) % 1
     frame = (frame + 1) % 64
+    burn.step(dt)
+    burn.along(past)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, history)
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, HISTORY, 1, gl.RGBA, gl.FLOAT, past)
+    const run = burn.now()
+    // light on everything around: the burn's level, with a flash as it catches
+    const level = run.flow * (0.5 + 1.2 * run.throttle) * (1 + 1.6 * Math.exp(-Math.max(run.burn, 0) * 7) * (run.burn > 0 ? 1 : 0))
+    plumeLevel.value = level
+    sway = (sway + dt * 15) % (2000 * Math.PI)
     const flick = calm ? 1 : plumeFlicker(t)
     const shake = calm ? [0, 0] : plumeShake(t)
 
     const [cur, ...hist] = flame
     use(pFlame, cur.fb, cur.w, cur.h, view)
-    bind(0, fieldTex)
+    bind(0, fieldTex, gl.TEXTURE_3D)
     bind(1, noiseTex, gl.TEXTURE_3D)
+    bind(2, history)
     gl.uniform1i(pFlame.u("uField"), 0)
     gl.uniform1i(pFlame.u("uNoise"), 1)
     gl.uniform3f(pFlame.u("uCam"), camX, CAM, 0)
     gl.uniform4f(pFlame.u("uPhase"), phase[0], phase[1], phase[2], phase[3])
     gl.uniform4f(pFlame.u("uProbe"), probe.x, probe.y, probe.s, 0)
     gl.uniform1f(pFlame.u("uStreak"), look.streak[0])
-    gl.uniform1f(pFlame.u("uJolt"), calm ? 0 : 0.012 * Math.sin(t * 61) + 0.01 * Math.sin(t * 97.3 + 1))
+    gl.uniform1i(pFlame.u("uHistory"), 2)
+    gl.uniform1fv(pFlame.u("uStretch"), field.stretch)
+    gl.uniform2f(pFlame.u("uSway"), sway, calm ? 0.004 : 0.012)
     gl.uniform1f(pFlame.u("uSteps"), steps())
     gl.uniform1f(pFlame.u("uFrame"), frame)
     gl.uniform3fv(pFlame.u("uSoot"), look.soot)
@@ -415,15 +453,15 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
     tri()
 
     // a 1/45 s shutter, whatever the display's refresh rate
-    const out = hist[1 - history]
+    const out = hist[1 - shown]
     use(pShutter, out.fb, out.w, out.h)
     bind(0, cur.tex)
-    bind(1, hist[history].tex)
+    bind(1, hist[shown].tex)
     gl.uniform1i(pShutter.u("uNew"), 0)
     gl.uniform1i(pShutter.u("uOld"), 1)
     gl.uniform1f(pShutter.u("uMix"), fresh ? 1 : 1 - Math.exp(-dt / 0.022))
     tri()
-    history = 1 - history
+    shown = 1 - shown
     fresh = false
 
     let src = out
@@ -451,19 +489,26 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
     use(pFinal, null, W, H, view)
     bind(0, out.tex)
     bind(1, bloom[0].tex)
-    bind(2, engine!.base.tex)
-    bind(3, engine!.plume.tex)
+    const [body, stand] = engine!.parts
+    bind(2, body.base.tex)
+    bind(3, body.plume.tex)
     bind(4, noiseTex, gl.TEXTURE_3D)
     gl.uniform1i(pFinal.u("uFlame"), 0)
     gl.uniform1i(pFinal.u("uBloom"), 1)
     gl.uniform1i(pFinal.u("uBase"), 2)
     gl.uniform1i(pFinal.u("uPlume"), 3)
     gl.uniform1i(pFinal.u("uNoise"), 4)
-    gl.uniform4fv(pFinal.u("uRect"), engine!.rect)
+    bind(5, (stand ?? body).base.tex)
+    bind(6, (stand ?? body).plume.tex)
+    gl.uniform1i(pFinal.u("uBase2"), 5)
+    gl.uniform1i(pFinal.u("uPlume2"), 6)
+    gl.uniform4fv(pFinal.u("uRect"), body.rect)
+    gl.uniform4fv(pFinal.u("uRect2"), stand ? stand.rect : [0, 0, 0, 0])
+    gl.uniform2f(pFinal.u("uGimbal"), Math.cos(run.angle), Math.sin(run.angle))
     gl.uniform2f(pFinal.u("uFlameSize"), out.w, out.h)
     gl.uniform3fv(pFinal.u("uBg"), opts.background)
-    gl.uniform3fv(pFinal.u("uLight"), look.light.map((v) => v * flick * 0.9))
-    gl.uniform3fv(pFinal.u("uThroat"), look.throat.map((v) => v * flick))
+    gl.uniform3fv(pFinal.u("uLight"), look.light.map((v) => v * flick * level))
+    gl.uniform3fv(pFinal.u("uThroat"), look.throat.map((v) => v * flick * level))
     gl.uniform1f(pFinal.u("uBloomAmt"), 0.085)
     gl.uniform1f(pFinal.u("uExposure"), look.exposure[0] * flick)
     // shake is in px at 1440: scale it with the engine
@@ -501,7 +546,8 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
       // off screen: finish the engine and draw one frame, so arriving costs nothing
       if (drawing) schedule()
       else if (count === 0) {
-        draw(now / 1000, 1 / 60)
+        // (a zero step: the engine waits to light until someone is watching)
+        draw(now / 1000, 0)
         fade = 0
         count++
       }
@@ -547,11 +593,13 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
     },
     pointer(p) {
       probe.on = !!p
-      if (!p || !cssW) return
+      if (!p || !cssW) return burn.steer(null)
       const u = p.x / cssW, v = 1 - p.y / cssH
       const sx = u * view[0] + view[2], sy = v * view[1] + view[3]
       const x = opts.vertical ? -sy : sx, y = opts.vertical ? sx : sy
       probe.on = x > 0.15
+      // and the engine swings to point at it
+      burn.steer(x > 0.6 ? Math.atan2(y, x + PIVOT) : null)
       probe.tx = x
       probe.ty = y
       // arrive in place rather than sweeping in from wherever it last was
@@ -561,24 +609,37 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
       }
     },
     setPropellant(p) {
-      which = p
+      // shut down, change over, light again
+      chosen = p
+      burn.relight(() => {
+        which = chosen
+        Object.assign(look, structuredClone(LOOKS[which]))
+      })
     },
-    propellant: () => which,
+    propellant: () => chosen,
     stats: () => ({ scale: governor.scale(), steps: steps(), size: flame[0] ? [flame[0].w, flame[0].h] : [0, 0], frames: count, ready: !!engine && !drawing }),
     renderAt(seconds, frames = 4) {
       if (!layout()) return
       dirty = false
       drawEngine(STRIPS)
       fade = 1
+      burn.settle()
       SPEED.forEach((v, i) => (phase[i] = (seconds * v * STRETCH[i]) % 1))
       for (let i = 0; i < frames; i++) draw(seconds + i / 60, 1 / 60)
     },
     stepAt: (seconds) => draw(seconds, 1 / 60),
+    cold() {
+      if (!layout()) return
+      dirty = false
+      drawEngine(STRIPS)
+      fade = 1
+    },
     dispose() {
       if (disposed) return
       disposed = true
       cancelAnimationFrame(raf)
       observer.disconnect()
+      plumeLevel.value = 1
       offQuality()
       release()
     },
