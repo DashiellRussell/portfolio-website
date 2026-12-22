@@ -4,37 +4,34 @@ import { useEffect, useMemo, useRef } from "react"
 import { Canvas, useFrame, useThree, type ThreeElements } from "@react-three/fiber"
 import * as THREE from "three"
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js"
-import { NOZZLE_BG } from "./nozzle-sim"
-import { FlameCard } from "./flame-card"
+import { PlumeCard } from "./plume/plume-card"
+import { calmMotion, plumeFlicker, plumeShake } from "./plume/flicker"
 import { useOnScreenActive } from "@/components/space/on-screen"
 import { useIsMobile } from "@/components/space/use-mobile"
 import { Prewarm, fastShaders } from "./prewarm"
+
+/** The panel behind everything: --surface-sunken. */
+const PANEL_BG = "03050a"
 
 /**
  * UNSW Rocketry: a static-fire test range.
  *
  * Two layers:
- *   1. the nozzle solver (an iframe), firing sideways across the top of the
- *      panel, kept above the heading;
+ *   1. the engine and its plume (`plume/`), firing sideways across the top of
+ *      the panel, kept above the heading;
  *   2. a transparent orthographic three.js layer over the whole panel, in
- *      panel pixels: cold vapour pouring off the engine, the pad with range
- *      markings, and a guided rocket lying on cradles in the foreground.
- *
- * The vapour has to come off the engine the solver draws, so `simLayout`
- * repeats the sim page's own layout maths (its `layout()`, embed branch) for
- * the iframe's box.
+ *      panel pixels: the pad with range markings, lit by the plume, and a
+ *      guided rocket lying on cradles in the foreground.
  */
 
-// Where the iframe sits in the panel, as fractions: full width (the sim pins
-// its engine to the left edge with `flushleft`), short enough that the plume
-// clears the heading below it.
+// Where the plume's canvas sits in the panel, as fractions: full width, short
+// enough that the plume clears the heading below it.
 type Box = { left: number; top: number; width: number; height: number }
 const SIM_BOX: Box = { left: 0, top: 0, width: 1, height: 0.66 }
 
 /**
- * Engine placement in panel pixels: origin at the injector face, `s` px per
- * sim unit. Mirrors the sim page's `layout()` in `flushleft` mode: the 3-unit
- * window is scaled to the iframe's full width and centred vertically.
+ * Engine placement in panel pixels: `s` px per scene unit (the panel is three
+ * units wide), origin on the left edge at the jet's axis.
  */
 function simLayout(W: number, H: number, box: Box) {
   const cw = W * box.width
@@ -43,10 +40,11 @@ function simLayout(W: number, H: number, box: Box) {
   return { ox: W * box.left, oy: H * box.top + ch / 2, s }
 }
 
-// Engine outline in sim units (from the solver's GEO block): outer radius of
-// the chamber wall, and where the exit plane is.
+// The engine in scene units: outer radius of the chamber wall, and where the
+// exit plane is.
 const R_CHAMBER = 0.113
 const X_EXIT = 0.5
+const EXIT_D = 0.192 // the exit plane's diameter
 const TILT = 0.55 // floor tilt toward the camera, radians
 
 /* --------------------------------------------------------------- materials */
@@ -74,100 +72,6 @@ const M = {
 
 const BOX = new THREE.BoxGeometry(1, 1, 1)
 const CYL = new THREE.CylinderGeometry(0.5, 0.5, 1, 32)
-
-/* ------------------------------------------------------------ cryo vapour */
-
-/**
- * Cold vapour boiling off the cryogenic hardware: soft sprites that peel off
- * each source, sink (it is denser than air), spread along the pad and fade.
- */
-function CryoVapour({ sources, floor, scale }: { sources: THREE.Vector3[]; floor: number; scale: number }) {
-  const N = 170
-  const { geo, mat, state } = useMemo(() => {
-    const geo = new THREE.BufferGeometry()
-    const pos = new Float32Array(N * 3)
-    const size = new Float32Array(N)
-    const alpha = new Float32Array(N)
-    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3))
-    geo.setAttribute("aSize", new THREE.BufferAttribute(size, 1))
-    geo.setAttribute("aAlpha", new THREE.BufferAttribute(alpha, 1))
-    const mat = new THREE.ShaderMaterial({
-      transparent: true,
-      depthWrite: false,
-      uniforms: {},
-      vertexShader: `attribute float aSize; attribute float aAlpha; varying float vA;
-        void main(){ vA=aAlpha; gl_PointSize=aSize; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
-      fragmentShader: `varying float vA;
-        void main(){ vec2 d=gl_PointCoord-0.5; float r=dot(d,d)*4.0; if(r>1.0) discard;
-          gl_FragColor=vec4(0.86,0.92,1.0, vA*(1.0-r)*(1.0-r)); }`,
-    })
-    const state = Array.from({ length: N }, () => ({ age: 0, life: 0, vx: 0, vy: 0 }))
-    return { geo, mat, state }
-  }, [])
-  useEffect(() => () => { geo.dispose(); mat.dispose() }, [geo, mat])
-
-  const spawn = (i: number, stagger: boolean) => {
-    const src = sources[Math.floor(Math.random() * sources.length)]
-    const p = geo.attributes.position as THREE.BufferAttribute
-    p.setXYZ(i, src.x + (Math.random() - 0.5) * 14 * scale, src.y + (Math.random() - 0.5) * 6 * scale, src.z + 20)
-    const st = state[i]
-    st.life = 2.2 + Math.random() * 2.2
-    st.age = stagger ? Math.random() * st.life : 0
-    st.vx = (Math.random() - 0.5) * 10 * scale
-    st.vy = -(14 + Math.random() * 18) * scale
-  }
-
-  useEffect(() => {
-    for (let i = 0; i < N; i++) spawn(i, true)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sources])
-
-  useFrame((_, dt) => {
-    const p = geo.attributes.position as THREE.BufferAttribute
-    const sz = geo.attributes.aSize as THREE.BufferAttribute
-    const al = geo.attributes.aAlpha as THREE.BufferAttribute
-    const step = Math.min(dt, 0.05)
-    for (let i = 0; i < N; i++) {
-      const st = state[i]
-      st.age += step
-      if (st.age >= st.life) { spawn(i, false); continue }
-      let x = p.getX(i) + st.vx * step
-      let y = p.getY(i) + st.vy * step
-      if (y < floor) { y = floor; st.vy = 0; st.vx *= 1.02; st.vx += (st.vx >= 0 ? 6 : -6) * step * scale }
-      else st.vy -= 4 * step * scale // gentle sinking acceleration
-      p.setXY(i, x, y)
-      const k = st.age / st.life
-      sz.setX(i, (14 + 110 * k) * scale)
-      // faint and growing: wisps read as vapour, bright small sprites read as smoke balls
-      al.setX(i, 0.1 * Math.sin(Math.PI * Math.min(1, k * 1.1)))
-    }
-    p.needsUpdate = sz.needsUpdate = al.needsUpdate = true
-  })
-
-  return <points geometry={geo} material={mat} frustumCulled={false} renderOrder={5} />
-}
-
-/**
- * Cold vapour pouring off the engine: LOX chill-down frosts the injector end
- * and the chamber, and the boil-off spills over the top and sinks off the
- * underside to pool on the pad. Sources sit on the sim's own engine outline.
- */
-function EngineCryo({ ox, oy, s, ground }: { ox: number; oy: number; s: number; ground: number }) {
-  const { size } = useThree()
-  const sources = useMemo(() => {
-    const P = (x: number, y: number) => new THREE.Vector3(x - size.width / 2, size.height / 2 - y, 0)
-    const rc = R_CHAMBER * s
-    const pts: THREE.Vector3[] = []
-    // along the chamber, top and bottom, densest at the injector end
-    for (const k of [0, 0.03, 0.06, 0.09, 0.12, 0.15]) {
-      pts.push(P(ox + k * s, oy + rc), P(ox + k * s, oy + rc), P(ox + k * s, oy - rc))
-    }
-    // and off the converging section into the throat
-    pts.push(P(ox + 0.2 * s, oy + rc * 0.75), P(ox + 0.24 * s, oy + rc * 0.58))
-    return pts
-  }, [ox, oy, s, size.width, size.height])
-  return <CryoVapour sources={sources} floor={size.height / 2 - ground + 0.01 * s} scale={s / 430} />
-}
 
 /* ------------------------------------------------------------------ floor */
 
@@ -470,15 +374,89 @@ function Environment() {
   return null
 }
 
-/** The plume's own light on the stand, floor and rocket, flickering with the burn. */
-function PlumeLight({ x, y, s }: { x: number; y: number; s: number }) {
-  const light = useRef<THREE.PointLight>(null)
-  useFrame((state) => {
-    if (!light.current) return
-    const t = state.clock.getElapsedTime()
-    light.current.intensity = 2.4 + Math.sin(t * 23) * 0.25 + Math.sin(t * 7.3) * 0.35
+/**
+ * The plume's own light on the pad and the rocket, flickering with the burn.
+ *
+ * The rocket gets a few point lights strung along the jet. The pad is lit in
+ * its own shader by the whole length of the jet as a line of light, so the
+ * concrete glows in a long pool under the plume, with a soft glossy streak.
+ */
+function PlumeLights({ ox, oy, s }: { ox: number; oy: number; s: number }) {
+  const { size } = useThree()
+  const lights = useRef<(THREE.PointLight | null)[]>([])
+  useFrame(() => {
+    const f = plumeFlicker(performance.now() / 1000)
+    lights.current.forEach((l) => l && (l.intensity = 0.95 * f))
   })
-  return <pointLight ref={light} position={[x, y, s * 0.6]} color="#ff9a4a" decay={0} intensity={2.4} />
+  return [0.35, 1.0, 1.7].map((d, i) => (
+    <pointLight
+      key={d}
+      ref={(l) => { lights.current[i] = l }}
+      position={[ox + (X_EXIT + d) * s - size.width / 2, size.height / 2 - oy, s * 0.45]}
+      color={i ? "#ff9d66" : "#ffb27a"}
+      decay={0}
+      intensity={0.95}
+    />
+  ))
+}
+
+/** The pad's concrete, lit by the jet as a line of light from the exit plane downstream. */
+function usePadMaterial(map: THREE.Texture, alphaMap: THREE.Texture, jet: { x0: number; x1: number; y: number; reach: number }) {
+  const { mat, uniforms } = useMemo(() => {
+    const uniforms = {
+      uJet: { value: new THREE.Vector4() },
+      uFlick: { value: 1 },
+    }
+    const mat = new THREE.MeshStandardMaterial({ color: "#5c6068", transparent: true, depthWrite: false, roughness: 0.95, metalness: 0, envMapIntensity: 0.3 })
+    mat.onBeforeCompile = (sh) => {
+      Object.assign(sh.uniforms, uniforms)
+      sh.vertexShader = sh.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vPad; varying vec3 vPadN;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvPad = (modelMatrix * vec4(position, 1.0)).xyz; vPadN = normalize(mat3(modelMatrix) * normal);")
+      sh.fragmentShader = sh.fragmentShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vPad; varying vec3 vPadN; uniform vec4 uJet; uniform float uFlick;")
+        .replace(
+          "#include <emissivemap_fragment>",
+          `#include <emissivemap_fragment>
+          {
+            // irradiance of a line light (jet from uJet.x to uJet.y at height uJet.z, z = 0), dimming downstream
+            vec3 n = normalize(vPadN);
+            vec3 e = vec3(0.0);
+            float gloss = 0.0;
+            for (int i = 0; i < 6; i++) {
+              float t = (float(i) + 0.5) / 6.0;
+              vec3 l = vec3(mix(uJet.x, uJet.y, t), uJet.z, 0.0) - vPad;
+              float d2 = dot(l, l) / (uJet.w * uJet.w);
+              vec3 u = normalize(l);
+              e += mix(vec3(1.0, 0.56, 0.3), vec3(0.8, 0.36, 0.3), t) * (1.0 - 0.6 * t) * max(dot(n, u), 0.0) / (0.12 + d2);
+              vec3 h = normalize(u + vec3(0.0, 0.0, 1.0));
+              gloss += pow(max(dot(n, h), 0.0), 26.0) * (1.0 - 0.6 * t);
+            }
+            totalEmissiveRadiance += uFlick * (diffuseColor.rgb * e * 3.2 + vec3(1.0, 0.58, 0.34) * gloss * 0.035);
+          }`
+        )
+    }
+    return { mat, uniforms }
+  }, [])
+  useEffect(() => () => mat.dispose(), [mat])
+  mat.map = map
+  mat.alphaMap = alphaMap
+  uniforms.uJet.value.set(jet.x0, jet.x1, jet.y, jet.reach)
+  useFrame(() => { uniforms.uFlick.value = plumeFlicker(performance.now() / 1000) })
+  return mat
+}
+
+/** Shakes this layer's camera with the engine, in step with the plume's canvas. */
+function PadShake({ px }: { px: number }) {
+  const { camera } = useThree()
+  const calm = useMemo(calmMotion, [])
+  useFrame(() => {
+    if (calm) return
+    const [x, y] = plumeShake(performance.now() / 1000)
+    camera.position.x = -x * px * 0.6
+    camera.position.y = -y * px * 0.6
+  })
+  return null
 }
 
 function Range() {
@@ -493,7 +471,8 @@ function Range() {
 
   const toWorld = (x: number, y: number) => [x - W / 2, H / 2 - y] as const
   const [gx, gy] = toWorld(W / 2, ground)
-  const [px, py] = toWorld(ox + (X_EXIT + 0.4) * s, oy)
+  const [jx, jy] = toWorld(ox + X_EXIT * s, oy)
+  const pad = usePadMaterial(map, alpha, { x0: jx, x1: jx + 1.9 * s, y: jy, reach: s })
 
   // the rocket scales with the panel, but never past a sensible size
   const rocketScale = THREE.MathUtils.clamp(W / 1440, 0.45, 1.15)
@@ -503,12 +482,11 @@ function Range() {
       <Environment />
       <ambientLight intensity={0.35} color="#8fa8c8" />
       <directionalLight position={[-400, 900, 800]} intensity={1.6} color="#e8eef8" />
-      <PlumeLight x={px} y={py} s={s} />
-      <EngineCryo ox={ox} oy={oy} s={s} ground={ground} />
+      <PadShake px={(EXIT_D * s) / 92} />
+      <PlumeLights ox={ox} oy={oy} s={s} />
       <group position={[gx, gy, 0]} rotation={[TILT, 0, 0]}>
-        <mesh position={[0, 0, depth / 2]} rotation={[-Math.PI / 2, 0, 0]} renderOrder={-1}>
+        <mesh position={[0, 0, depth / 2]} rotation={[-Math.PI / 2, 0, 0]} renderOrder={-1} material={pad}>
           <planeGeometry args={[W * 3, depth]} />
-          <meshStandardMaterial map={map} alphaMap={alpha} color="#5c6068" transparent depthWrite={false} roughness={0.95} metalness={0} envMapIntensity={0.3} />
         </mesh>
         <GuidedRocket
           position={[W * 0.16, 24 * rocketScale + 17 * rocketScale, depth * 0.52]}
@@ -529,15 +507,16 @@ export function RocketRange() {
   // phones: just the engine firing down the card, no range overlay
   if (mobile)
     return (
-      <div style={{ position: "absolute", inset: 0, background: `#${NOZZLE_BG}` }}>
-        <FlameCard
+      <div style={{ position: "absolute", inset: 0, background: `#${PANEL_BG}` }}>
+        <PlumeCard
           key="vertical"
           vertical
           active={active}
           // the injector clear of the header bar, the exit a seventh of the
           // card's width across, so a few shock cells fit above the copy
           exitX={0.57}
-          unitsPerWidth={1.1}
+          exitD={0.145}
+          background={PANEL_BG}
           style={{
             position: "absolute",
             inset: 0,
@@ -552,14 +531,13 @@ export function RocketRange() {
       </div>
     )
   return (
-    <div style={{ position: "absolute", inset: 0, background: `#${NOZZLE_BG}` }}>
-      <FlameCard
+    <div style={{ position: "absolute", inset: 0, background: `#${PANEL_BG}` }}>
+      <PlumeCard
         active={active}
-        // the exit plane where the old sim put it (X_EXIT of a 3-unit-wide
-        // window), scaled so its exit diameter (0.192 sim units) matches the
-        // flame's (0.16 domain units)
+        // the exit plane and its diameter where the pad's markings and lights expect them
         exitX={X_EXIT / 3}
-        unitsPerWidth={(3 * 0.16) / 0.192}
+        exitD={EXIT_D / 3}
+        background={PANEL_BG}
         style={{
           position: "absolute",
           left: `${SIM_BOX.left * 100}%`,
