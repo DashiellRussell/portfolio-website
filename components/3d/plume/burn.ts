@@ -44,20 +44,24 @@ export function createBurn(opts: { maxUp: number; maxDown: number }) {
       onLight = null
     }
 
-    // ignition: a soft low-pressure flame first, then mainstage, a touch over, settling
+    // Ignition: gas at once and a little over pressure, then settling. The
+    // lowest settings are skipped: there the whole jet sits behind one flat
+    // shock and glows solid white. The diamonds come in through `form`.
     let want = 0, gas = 0
     if (burn >= 0) {
-      gas = ease(burn / 0.22)
-      want = 0.04 + 0.1 * ease(burn / 0.5) + 0.28 * ease((burn - 0.7) / 1.1) + 0.14 * ease((burn - 1.5) / 0.4) * (1 - ease((burn - 2.1) / 0.8))
+      gas = ease(burn / 0.05)
+      want = 0.42 + 0.14 * (1 - ease((burn - 0.15) / 1.3))
       // Then the throttle wanders, as on a throttling test, on top of the
       // burn's own roughness. It stays below the setting where the exhaust
       // matches the air's pressure (about 0.7): shocks vanish there.
-      const run = ease((burn - 2.8) / 1.5) * (calm ? 0.35 : 1)
+      const run = ease((burn - 1.7) / 1.5) * (calm ? 0.35 : 1)
       want += run * (0.12 * Math.sin(t * 0.83 + 1.2 * Math.sin(t * 0.31)) + 0.06 * Math.sin(t * 2.07 + 1))
       if (!calm) want += gas * (0.018 * Math.sin(t * 13.1 + 2 * Math.sin(t * 3.3)) + 0.014 * Math.sin(t * 29.7))
     }
-    throttle += (clamp(want, 0, 1) - throttle) * (1 - Math.exp(-dt * 16))
-    flow += (gas - flow) * (1 - Math.exp(-dt * (gas > flow ? 30 : 9)))
+    // (lit from cold there is no old pressure to ease away from)
+    if (was < 0 && burn >= 0) throttle = want
+    throttle += (clamp(want, 0, 1) - throttle) * (1 - Math.exp(-dt * (burn < 0 ? 3 : 16)))
+    flow += (gas - flow) * (1 - Math.exp(-dt * (gas > flow ? 60 : 9)))
 
     // the gimbal: toward the pointer when there is one, else a slow test pattern
     const idle = ease((t - aimAt - 2.5) / 2)
@@ -94,6 +98,12 @@ export function createBurn(opts: { maxUp: number; maxDown: number }) {
     settle() {
       for (let i = 0; i < 260; i++) step(1 / 60)
     },
+    /**
+     * Start-up along the jet, in distance downstream: how far the first gas has
+     * got, and how far out the shock cells have settled. The diamonds sharpen
+     * one after another from the nozzle, each needing the one before it.
+     */
+    start: () => (burn < 0 ? { head: 1e3, form: 1e3 } : { head: burn * SPEED - 1, form: Math.max(0, burn - 0.18) * 9 }),
     now: () => ({ throttle, flow, angle: past.length ? past[past.length - 1].angle : 0, burn }),
     /** RGBA per column: throttle, gas flow, the jet's sideways offset and its slope. */
     along(out: Float32Array) {

@@ -84,6 +84,7 @@ uniform float uStretch[12]; // each baked state's shock cell length, relative
 uniform vec3 uCam;        // camera x, distance, (unused)
 uniform vec4 uPhase;      // how far each noise layer has convected (texture units, wrapped)
 uniform vec4 uProbe;      // xy, strength, (unused): the pointer, an obstacle in the flow
+uniform vec2 uStart;      // while lighting: how far the gas has got, how far out the shock cells have settled
 uniform vec2 uSway;       // phase of the jet's own sway, its strength
 uniform float uStreak;    // contrast of the streaks
 uniform float uSteps;
@@ -122,7 +123,8 @@ void main() {
   float py = p.y - h.z;
 
   // the plume's widest reach here
-  float R = 0.6 + 0.105 * max(p.x, 0.0);
+  float rough = 1.0 - smoothstep(-0.4, 1.6, uStart.y - p.x); // not settled yet here
+  float R = (0.6 + 0.105 * max(p.x, 0.0)) * (1.0 + 0.45 * rough);
   float zz = R * R - py * py;
   if (zz <= 0.0) return;
   float z1 = sqrt(zz), z0 = -z1;
@@ -138,7 +140,7 @@ void main() {
   float stretch = 1.0 / mix(uStretch[si], uStretch[si + 1], st - float(si)) - 1.0;
   float sw = (st + 0.5) / 12.0;
   float gas = smoothstep(0.0, 0.7, h.y);
-  float slim = 1.0 / mix(0.5, 1.0, h.y);
+  float slim = 1.0 / mix(0.7, 1.0, h.y);
 
   vec3 col = vec3(0.0);
   float tr = 1.0;
@@ -171,17 +173,23 @@ void main() {
       // far plume billows as one body instead of shredding.
       float far = smoothstep(2.0, 11.0, x);
       // a supersonic jet's edge is thin and hard at the nozzle and frays slowly
-      float d = 0.012 + 0.034 * min(x, 12.0);
+      float d = (0.012 + 0.034 * min(x, 12.0)) * (1.0 + 1.2 * rough) + 0.05 * rough;
       float rr = r + d * (0.9 * a.r + 1.0 * b.r + mix(0.9, 0.4, far) * g + 0.3 * v) * smoothstep(0.0, 0.15, r);
       float xx = x + (0.35 * a.g + 0.1 * b.b) * min(x * 0.25, 1.0);
       // The bake's jet burns out inside the frame; a full-size engine's runs far
       // past it. So the column spreads at a steady angle and ages ever slower
       // downstream, instead of tapering to a point.
-      rr /= 1.0 + 0.052 * x;
+      rr /= (1.0 + 0.052 * x) * (1.0 + 0.12 * rough);
       xx = xx < 4.0 ? xx : 4.0 + 6.0 * (1.0 - exp(-(xx - 4.0) / 6.0));
       xx += stretch * xx * exp(-xx / 7.0);
       vec3 f = texture(uField, vec3(xx / FIELD.x, abs(rr) * slim / FIELD.y, sw)).rgb;
-      float P = f.x, T = f.y, Z = f.z * gas;
+      float P = f.x, T = f.y;
+      // before the shock cells settle the jet is at the air's pressure, evenly hot
+      float even = mix(P, 1.0, rough);
+      T *= pow(even / P, 0.17);
+      P = even;
+      // the first gas out: a torn, blunt front
+      float Z = f.z * gas * smoothstep(0.0, 1.4, uStart.x - x + 4.0 * a.r + 3.0 * b.r + 1.5 * g - 1.2 * r * r);
 
       // unmixedness
       float s = sqrt(max(Z * (1.0 - Z), 0.0));

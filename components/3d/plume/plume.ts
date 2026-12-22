@@ -443,6 +443,8 @@ export async function startPlume(canvas: HTMLCanvasElement, opts: PlumeOptions):
     gl.uniform1f(pFlame.u("uStreak"), look.streak[0])
     gl.uniform1i(pFlame.u("uHistory"), 2)
     gl.uniform1fv(pFlame.u("uStretch"), field.stretch)
+    const start = burn.start()
+    gl.uniform2f(pFlame.u("uStart"), start.head, start.form)
     gl.uniform2f(pFlame.u("uSway"), sway, calm ? 0.001 : 0.0025)
     gl.uniform1f(pFlame.u("uSteps"), steps())
     gl.uniform1f(pFlame.u("uFrame"), frame)
