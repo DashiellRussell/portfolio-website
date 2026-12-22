@@ -13,9 +13,8 @@ const dev = process.env.NODE_ENV !== "production"
 const csp = [
   "default-src 'self'",
   `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'${dev ? " 'unsafe-eval' https://va.vercel-scripts.com" : ""}`,
-  // the WebGL fallback page (public/sims/nozzle.html) loads its font from Google
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' data: https://fonts.gstatic.com",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self' data:",
   "img-src 'self' data: blob:",
   "media-src 'self'",
   `connect-src 'self' https://api.github.com${dev ? " ws: wss:" : ""}`,
