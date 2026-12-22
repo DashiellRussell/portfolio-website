@@ -5,7 +5,7 @@ const ELSEWHERE = [
   { label: "GitHub", href: "https://github.com/DashiellRussell" },
   { label: "LinkedIn", href: "https://www.linkedin.com/in/dashiell-russell-9973482a1" },
   { label: "Instagram", href: "https://www.instagram.com/dashiell_russell/" },
-  { label: "Email", href: "mailto:dashiell.russell@gmail.com" },
+  { label: "Contact", href: "/#contact" },
   { label: "Résumé", href: "/Dashiell Russell - Resume.pdf" },
 ]
 
@@ -26,7 +26,7 @@ export function SiteFooter() {
           <p className="mb-4 max-w-xs leading-relaxed text-[var(--muted-foreground)]">
             Mechatronics engineering and physics at UNSW. Spacecraft electronics, avionics, and robotics.
           </p>
-          <p className="label" style={{ fontSize: "var(--step-0)", letterSpacing: "0.16em" }}>Sydney, Australia</p>
+          <p className="label" style={{ fontSize: "var(--step-0)", letterSpacing: "0.16em" }}>San Francisco, USA</p>
         </div>
 
         <nav aria-label="Work">

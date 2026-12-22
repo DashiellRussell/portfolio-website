@@ -1,15 +1,14 @@
 "use client"
 
 import { useState } from "react"
-import { ArrowRight, Check, Copy as CopyIcon } from "lucide-react"
+import { ArrowRight, Check } from "lucide-react"
 import { ZoneSection } from "./zone-section"
 import { Reveal } from "./scroll"
 
-const EMAIL = "dashiell.russell@gmail.com"
-
 /**
- * Contact: a short form plus the direct channels. The form posts to
- * /api/contact, which emails me and sends the visitor a confirmation.
+ * Contact: a short form plus public profiles. No email address or phone
+ * number on the page: the form posts to /api/contact, which emails me
+ * through Resend and sends the visitor a confirmation.
  */
 export function ContactSection() {
   const empty = { name: "", email: "", org: "", subject: "", message: "", website: "" }
@@ -18,11 +17,12 @@ export function ContactSection() {
   const [bad, setBad] = useState({ name: false, email: false })
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<"idle" | "sending" | "sent">("idle")
-  const [copied, setCopied] = useState(false)
 
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     setForm((f) => ({ ...f, [k]: e.target.value }))
     if (k === "name" || k === "email") setBad((b) => ({ ...b, [k]: false }))
+    // a new message starts: the button goes back from the tick to the arrow
+    setStatus((st) => (st === "sent" ? "idle" : st))
   }
 
   const submit = async (e: React.FormEvent) => {
@@ -49,16 +49,6 @@ export function ContactSection() {
     }
   }
 
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(EMAIL)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
-    } catch {
-      // clipboard blocked; the address is visible to select by hand
-    }
-  }
-
   const field = "w-full border bg-transparent px-4 py-3 outline-none transition-colors focus:border-[var(--accent)]"
   const fieldStyle = { borderColor: "var(--border-strong)" }
   const badStyle = { borderColor: "#ff5a4a", boxShadow: "0 0 0 1px #ff5a4a inset" }
@@ -70,20 +60,10 @@ export function ContactSection() {
           <p className="label label-accent mb-5">Contact</p>
           <h2 className="headline mb-8 max-w-md">Let&apos;s talk.</h2>
           <p className="mb-10 max-w-md leading-relaxed text-[var(--muted-foreground)]">
-            Spacecraft electronics, avionics, robotics, embedded systems. Tell me what you are working on.
+            Spacecraft electronics, avionics, robotics, embedded systems. Tell me what you are working on and I&apos;ll get back to you by email.
           </p>
 
           <dl className="grid gap-6">
-            <div>
-              <dt className="label mb-2">Email</dt>
-              <dd className="flex flex-wrap items-center gap-3">
-                <a href={`mailto:${EMAIL}`} className="hover:text-[var(--accent)]">{EMAIL}</a>
-                <button type="button" onClick={copy} className="label inline-flex items-center gap-1.5 hover:text-[var(--accent)]">
-                  {copied ? <Check className="h-3.5 w-3.5" /> : <CopyIcon className="h-3.5 w-3.5" />}
-                  {copied ? "Copied" : "Copy"}
-                </button>
-              </dd>
-            </div>
             <div>
               <dt className="label mb-2">LinkedIn</dt>
               <dd>
@@ -94,7 +74,7 @@ export function ContactSection() {
             </div>
             <div>
               <dt className="label mb-2">Based in</dt>
-              <dd>Sydney, Australia</dd>
+              <dd>San Francisco, USA</dd>
             </div>
             <div>
               <dt className="label mb-2">Résumé</dt>
@@ -157,13 +137,31 @@ export function ContactSection() {
               <button
                 type="submit"
                 disabled={status === "sending"}
-                className="group inline-flex items-center gap-3 px-7 py-4 transition-opacity disabled:opacity-60"
+                aria-busy={status === "sending"}
+                className="group inline-flex min-w-[15rem] items-center justify-between gap-3 px-7 py-4 transition-[transform,box-shadow,opacity] duration-200 ease-out hover:-translate-y-0.5 hover:shadow-[0_8px_28px_-6px_var(--accent)] focus-visible:-translate-y-0.5 focus-visible:shadow-[0_8px_28px_-6px_var(--accent)] active:translate-y-0 active:shadow-none disabled:cursor-wait disabled:translate-y-0 disabled:opacity-80 disabled:shadow-none motion-reduce:transition-none motion-reduce:hover:translate-y-0"
                 style={{ background: "var(--foreground)", color: "var(--background)" }}
               >
                 <span className="label" style={{ color: "inherit" }}>
-                  {status === "sending" ? "Sending…" : "Send message"}
+                  {status === "sending" ? "Sending…" : status === "sent" ? "Sent" : "Send message"}
                 </span>
-                <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
+                {/* one slot, three icons crossfading: arrow, spinner while sending, tick once sent */}
+                <span className="relative h-4 w-4" aria-hidden="true">
+                  <ArrowRight
+                    className={`absolute inset-0 h-4 w-4 transition-all duration-200 group-hover:translate-x-1.5 motion-reduce:transition-none ${
+                      status === "idle" ? "scale-100 opacity-100" : "scale-50 opacity-0"
+                    }`}
+                  />
+                  <span
+                    className={`absolute inset-0 rounded-full border-2 border-current border-t-transparent transition-opacity duration-200 motion-reduce:animate-none ${
+                      status === "sending" ? "animate-spin opacity-100" : "opacity-0"
+                    }`}
+                  />
+                  <Check
+                    className={`absolute inset-0 h-4 w-4 transition-all duration-200 motion-reduce:transition-none ${
+                      status === "sent" ? "scale-100 opacity-100" : "scale-50 opacity-0"
+                    }`}
+                  />
+                </span>
               </button>
             </div>
           </form>
