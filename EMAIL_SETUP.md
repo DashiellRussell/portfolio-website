@@ -11,7 +11,7 @@ Your email address is not on the site anywhere; it only lives in the server env.
 
 ## Environment variables
 
-Set these in `.env.local` locally and in the Vercel project settings:
+Locally, copy `.env.example` to `.env.local` (git ignores it) and fill it in. In production, set the same three in the Vercel project settings:
 
 ```env
 RESEND_API_KEY=re_xxxxxxxx        # Resend → API Keys, "Sending access" is enough
